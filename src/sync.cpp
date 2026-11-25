@@ -1,14 +1,18 @@
 #include "sync.hpp"
+#include <cerrno>
+#include <cstring>
 #include <fcntl.h>
-#include <unistd.h>
 #include <stdexcept>
-#include <utility>
+#include <string>
+#include <unistd.h>
 
 namespace catbox {
 
 SyncPipe::SyncPipe() {
     if (::pipe2(fds_, O_CLOEXEC) < 0) {
-        throw std::runtime_error("Не удалось создать канал синхронизации pipe2");
+        throw std::runtime_error(
+            "Не удалось создать канал синхронизации pipe2: " + std::string(std::strerror(errno))
+        );
     }
 }
 
@@ -38,17 +42,41 @@ SyncPipe& SyncPipe::operator=(SyncPipe&& other) noexcept {
 
 void SyncPipe::wait_proceed() {
     char buf = 0;
-    ssize_t bytes = ::read(fds_[0], &buf, sizeof(buf));
-    if (bytes <= 0) {
-        throw std::runtime_error("Канал синхронизации разорван до получения сигнала");
+    while (true) {
+        const ssize_t bytes = ::read(fds_[0], &buf, sizeof(buf));
+        if (bytes > 0) {
+            return;
+        }
+        if (bytes == 0) {
+            throw std::runtime_error(
+                "Канал синхронизации закрыт до получения сигнала подтверждения (EOF)"
+            );
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        throw std::runtime_error(
+            "Ошибка чтения из канала синхронизации: " + std::string(std::strerror(errno))
+        );
     }
 }
 
 void SyncPipe::notify_proceed() {
-    char buf = 'G';
-    ssize_t bytes = ::write(fds_[1], &buf, sizeof(buf));
-    if (bytes != 1) {
-        throw std::runtime_error("Ошибка отправки сигнала подтверждения в pipe");
+    const char buf = 'G';
+    while (true) {
+        const ssize_t bytes = ::write(fds_[1], &buf, sizeof(buf));
+        if (bytes == 1) {
+            return;
+        }
+        if (bytes < 0 && errno == EINTR) {
+            continue;
+        }
+        if (bytes < 0) {
+            throw std::runtime_error(
+                "Ошибка отправки сигнала подтверждения в pipe: " + std::string(std::strerror(errno))
+            );
+        }
+        throw std::runtime_error("Не удалось записать байт подтверждения в pipe");
     }
 }
 

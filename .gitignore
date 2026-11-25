@@ -1,6 +1,7 @@
 # Сборка C/C++
 build/
 cmake-build-*/
+Testing/
 *.o
 *.obj
 *.a

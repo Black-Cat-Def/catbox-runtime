@@ -1,8 +1,8 @@
 # catbox
 
-Легковесный контейнерный рантайм на C++17 для Linux, реализующий изоляцию процессов на базе механизмов ядра (Namespaces, `pivot_root`), ограничение вычислительных ресурсов через cgroups v2 и сбор телеметрии.
+Легковесный контейнерный рантайм на C++17 для Linux, реализующий изоляцию процессов и файловой системы на базе механизмов ядра (Namespaces, `pivot_root`). В следующих этапах дорожной карты проект расширяется поддержкой cgroups v2, спецификации OCI (`config.json`), сброса capabilities и сбором телеметрии.
 
-Проект исследует и реализует низкоуровневые примитивы операционной системы Linux, лежащие в основе промышленных OCI-рантаймов (`runc`, `crun`), без использования сторонних демонов (демонических прослоек вроде dockerd).
+Проект исследует и реализует низкоуровневые примитивы операционной системы Linux, лежащие в основе промышленных OCI-рантаймов (`runc`, `crun`), без использования сторонних демонов (демонических прослоек вроде `dockerd`).
 
 ---
 
@@ -18,30 +18,33 @@ sequenceDiagram
     participant Pipe as IPC Канал (SyncPipe)
     participant Container as Потомок (Container Init)
     
-    User->>Supervisor: catbox run --rootfs <PATH> [--hostname <NAME>] <CMD>
-    Supervisor->>Supervisor: Валидация аргументов и прав root (geteuid == 0)
-    Supervisor->>Supervisor: Выделение 4 МБ стека (mmap)
+    User->>Supervisor: catbox run [OPTIONS] --rootfs <PATH> [--] <CMD>
+    Supervisor->>Supervisor: Разбор CLI, валидация hostname и проверка geteuid == 0
+    Supervisor->>Supervisor: Выделение 4 МБ стека с guard page (MmapStack: mmap + mprotect)
     Supervisor->>Pipe: Создание канала pipe2(O_CLOEXEC)
     Supervisor->>Container: clone(CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC)
     activate Container
+    Supervisor->>Supervisor: ScopedChildProcess + ScopedParentSignals (SIGPIPE/SIGTERM/SIGHUP/SIGINT)
+    Container->>Container: prctl(PR_SET_PDEATHSIG, SIGKILL)
     Container->>Pipe: wait_proceed() (блокирующее ожидание)
     
     Note over Supervisor: [Этап 2] Создание cgroups v2 и запись PID
     Supervisor->>Pipe: notify_proceed() (байт разблокировки)
     
+    Container->>Container: setsid() (если --new-session или stdin не TTY)
     Container->>Container: setup_uts_namespace (sethostname)
     Container->>Container: setup_mount_namespace (MS_PRIVATE, bind-mount rootfs)
-    Container->>Container: pivot_root(rootfs, .pivot_old) + chdir("/")
-    Container->>Container: umount2("/.pivot_old", MNT_DETACH)
+    Container->>Container: chdir(rootfs) + pivot_root(".", ".") + umount2(".", MNT_DETACH) + chdir("/")
     Container->>Container: mount("proc", "/proc", "proc")
+    Container->>Container: close_extra_fds() + sanitize_environment(clearenv)
     Container->>Container: execute_command (execvp целевого бинарника)
     Note over Container: Контейнер запущен (PID 1)
     
-    Supervisor->>Supervisor: waitpid(child_pid) (ожидание завершения)
+    Supervisor->>Supervisor: ScopedChildProcess::wait() (waitpid с обработкой EINTR)
     
     Container-->>Supervisor: exit(code)
     deactivate Container
-    Supervisor->>Supervisor: munmap стека и возврат кода выхода
+    Supervisor->>Supervisor: RAII-очистка стека/сигналов и возврат кода выхода
     Supervisor-->>User: Завершение работы
 ```
 
@@ -51,19 +54,23 @@ sequenceDiagram
 
 ```
 catbox/
-├── CMakeLists.txt         # Конфигурация сборки CMake (C++17, -Wall, -Wextra)
+├── .gitattributes             # Фиксация LF для исходников, CMake, YAML и shell-скриптов
+├── .github/workflows/ci.yml   # GitHub Actions CI: сборка GCC/Clang (ASan/UBSan), CTest, smoke-тесты
+├── CMakeLists.txt             # Конфигурация сборки CMake (C++17, catbox_core, строгие флаги)
 ├── include/
-│   ├── cli.hpp            # Парсер аргументов командной строки и справка
-│   ├── container.hpp      # Структура конфигурации ContainerConfig
-│   ├── isolation.hpp      # Интерфейс изоляции и порождения процессов
-│   └── sync.hpp           # RAII-обертка над IPC-каналом синхронизации (pipe2)
+│   ├── cli.hpp                # Типы результата парсинга и интерфейс CLI
+│   ├── container.hpp          # Структура конфигурации ContainerConfig
+│   ├── isolation.hpp          # Интерфейс изоляции и порождения процессов
+│   └── sync.hpp               # RAII-обертка над IPC-каналом синхронизации (pipe2)
 ├── src/
-│   ├── cli.cpp            # Реализация разбора флагов CLI и валидации
-│   ├── isolation.cpp      # Системные вызовы clone, pivot_root, sethostname, execvp
-│   ├── main.cpp           # Точка входа в утилиту
-│   └── sync.cpp           # Реализация межпроцессной синхронизации (SyncPipe)
+│   ├── cli.cpp                # Разбор флагов CLI и валидация имени хоста
+│   ├── isolation.cpp          # RAII-супервайзер, clone, pivot_root, очистка FD/env, execvp
+│   ├── main.cpp               # Точка входа в утилиту
+│   └── sync.cpp               # Реализация SyncPipe с обработкой EINTR и errno
+├── tests/
+│   └── catbox_tests.cpp       # Модульные тесты (CLI, hostname, SyncPipe, валидация rootfs)
 └── scripts/
-    └── fetch_rootfs.sh    # Загрузка и подготовка минимального rootfs (BusyBox)
+    └── fetch_rootfs.sh        # Загрузка и SHA-256 проверка минимального rootfs (BusyBox)
 ```
 
 ---
@@ -73,21 +80,25 @@ catbox/
 1. **Изоляция пространств имён (Namespaces):**
    - **PID (`CLONE_NEWPID`)** — отдельное дерево процессов. Первый запущенный внутри контейнера процесс получает `PID = 1`.
    - **Mount (`CLONE_NEWNS`)** — собственная независимая таблица точек монтирования.
-   - **UTS (`CLONE_NEWUTS`)** — собственное сетевое имя хоста (`hostname`), не влияющее на хостовую систему.
+   - **UTS (`CLONE_NEWUTS`)** — собственное сетевое имя хоста (`hostname`), проверяемое на этапе разбора CLI.
    - **IPC (`CLONE_NEWIPC`)** — изолированные очереди сообщений POSIX/SysV и разделяемая память.
 
-2. **Изоляция файловой системы (`pivot_root`):**
+2. **Изоляция файловой системы (`pivot_root(".", ".")`):**
    - Перевод всех точек монтирования в приватный режим (`MS_REC | MS_PRIVATE`), предотвращающий утечку монтирований на хост.
    - Превращение каталога `rootfs` в точку монтирования через bind mount (`MS_BIND | MS_REC`).
-   - Атомарная подмена корня системным вызовом `pivot_root(2)` с перемещением хостового корня в скрытую временную директорию.
-   - Переход в новый корень (`chdir("/")`) и полное отсоединение старого хостового корня через `umount2(..., MNT_DETACH)`.
+   - Атомарная подмена корня приёмом `chdir(rootfs)` + `pivot_root(".", ".")` и мгновенное отсоединение хостового дерева через `umount2(".", MNT_DETACH)` — без создания временных каталогов внутри `rootfs` (работает в том числе с read-only `rootfs`).
    - Монтирование виртуальной псевдофайловой системы `/proc` (`MS_NOSUID | MS_NODEV | MS_NOEXEC`), отображающей только изолированные процессы контейнера.
 
-3. **Синхронизация процессов (IPC SyncPipe):**
-   - Гарантирует отсутствие гонки (race condition) между родителем и потомком: потомок не начинает менять файловую систему и исполнять код, пока родитель не подтвердит готовность окружения.
+3. **Гигиена окружения и защита ресурсов (RAII и сисколлы):**
+   - **Безопасный стек (`MmapStack`):** выделение 4 МБ стека через `mmap` с дополнительной защитной страницей (`mprotect(..., PROT_NONE)`) и автоматическим освобождением.
+   - **Надёжное управление жизненным циклом (`ScopedChildProcess` / `ScopedParentSignals`):** проброс сигналов (`SIGTERM`, `SIGHUP`, и `SIGINT`/`SIGQUIT` в неинтерактивном режиме или с `--new-session`), игнорирование `SIGPIPE` в родителе, гарантия `SIGKILL` + `waitpid` при исключениях и `PR_SET_PDEATHSIG` в потомке.
+   - **Закрытие лишних дескрипторов и очистка `environ`:** `close_range(..., CLOSE_RANGE_CLOEXEC)` с fallback-обходом `/proc/self/fd`, а также `clearenv()` с явной установкой минимальных переменных (`PATH`, `HOME`, `USER`, `LOGNAME`, `TERM`).
 
-4. **Запуск команд (`execvp`):**
-   - Безопасное замещение процесса контейнера целевым исполняемым файлом (например, `/bin/sh`) с сохранением дескрипторов ввода/вывода (терминала).
+4. **Синхронизация процессов (IPC `SyncPipe`):**
+   - Гарантирует отсутствие гонки (race condition) между родителем и потомком на базе `pipe2(O_CLOEXEC)` с повтором системных вызовов при `EINTR` и детализацией ошибок `errno`.
+
+5. **Запуск команд (`execvp`):**
+   - Безопасное замещение процесса контейнера целевым исполняемым файлом без загрязнения `stdout` контейнера диагностикой рантайма (логи выводятся в `stderr` только с флагом `--verbose`).
 
 ---
 
@@ -106,7 +117,7 @@ catbox/
 ### 1. Подготовка окружения (в Linux / WSL2 Ubuntu)
 
 ```bash
-sudo apt update && sudo apt install -y build-essential cmake curl libcap-dev
+sudo apt update && sudo apt install -y build-essential cmake curl pkg-config libcap-dev
 ```
 
 ### 2. Подготовка минимального rootfs (BusyBox)
@@ -116,12 +127,17 @@ chmod +x scripts/fetch_rootfs.sh
 ./scripts/fetch_rootfs.sh
 ```
 
-### 3. Сборка и установка проекта
+Скрипт проверяет архитектуру (`x86_64`), скачивает бинарник BusyBox, сверяет его контрольную сумму SHA-256 и создаёт символические ссылки для всех встроенных утилит.
+
+### 3. Сборка, тестирование и установка проекта
 
 ```bash
-# Сборка бинарника в каталоге build
+# Сборка бинарника и модульных тестов в каталоге build
 cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+cmake --build build --parallel
+
+# Запуск модульных тестов
+ctest --test-dir build --output-on-failure
 
 # Установка утилиты в систему (/usr/local/bin)
 sudo cmake --install build
@@ -130,10 +146,17 @@ sudo cmake --install build
 ### 4. Запуск изолированного контейнера
 
 ```bash
+# Просмотр опций команды run (без прав root)
+catbox run --help
+
 # Запуск интерактивного шелла с собственным именем хоста
 sudo catbox run --rootfs .rootfs/busybox --hostname mybox /bin/sh
 
-# (Либо напрямую без установки: sudo ./build/catbox run --rootfs .rootfs/busybox /bin/sh)
+# С отладочными логами рантайма в stderr и разделителем '--' перед командой
+sudo catbox run --verbose --rootfs .rootfs/busybox --hostname=mybox -- /bin/sh -c "hostname && ps"
+
+# В новой терминальной сессии (setsid)
+sudo catbox run --new-session --rootfs .rootfs/busybox /bin/sh
 ```
 
 **Проверка изоляции внутри контейнера:**
@@ -151,6 +174,8 @@ drwxr-xr-x    2 root     root          4096 bin
 drwxr-xr-x    2 root     root          4096 dev
 drwxr-xr-x    2 root     root          4096 etc
 dr-xr-xr-x   11 root     root             0 proc
+drwxr-xr-x    2 root     root          4096 root
+drwxrwxrwt    2 root     root          4096 tmp
 drwxr-xr-x    2 root     root          4096 sys
 ```
 
@@ -159,14 +184,13 @@ drwxr-xr-x    2 root     root          4096 sys
 ## Дорожная карта разработки (Roadmap)
 
 - [x] **Этап 1: Базовая изоляция и запуск процессов (MVP) — ВЫПОЛНЕН**
-  - [x] Настройка сборочной системы `CMakeLists.txt` под C++17 (`_GNU_SOURCE`) и правила установки `cmake --install`.
-  - [x] Каркас CLI точки входа (`main.cpp`, `cli.cpp`) и валидация привилегий `root`.
-  - [x] Скрипт скачивания rootfs (`busybox`) с автогенерацией полного набора утилит.
-  - [x] Структура конфигурации контейнера `ContainerConfig` и парсер аргументов.
-  - [x] Канал синхронизации родителя и потомка `SyncPipe` на базе `pipe2(O_CLOEXEC)`.
-  - [x] Порождение процесса в пространствах имён (`clone`: PID, Mount, UTS, IPC).
-  - [x] Изоляция ФС: `pivot_root`, безопасное отмонтирование старого корня, монтирование `/proc`.
-  - [x] Изоляция имени хоста (UTS) и запуск целевой команды (`execvp`).
+  - [x] Сборочная система `CMakeLists.txt` (C++17, `catbox_core`, `CTest`, проверка `libcap` и `<sys/capability.h>`).
+  - [x] CLI точка входа (`main.cpp`, `cli.cpp`), поддержка `--rootfs=`, `--hostname=`, `--verbose`, `--new-session`, `--`, справка `run --help` без прав `root`.
+  - [x] Скрипт подготовки rootfs (`fetch_rootfs.sh`) с проверкой архитектуры и SHA-256.
+  - [x] Канал синхронизации родителя и потомка `SyncPipe` на базе `pipe2(O_CLOEXEC)` с обработкой `EINTR`.
+  - [x] Порождение процесса (`clone`: PID, Mount, UTS, IPC) с RAII-управлением стеком (guard page), дочерним PID и сигналами.
+  - [x] Изоляция ФС (`pivot_root(".", ".")`, отмонтирование старого корня, `/proc`), очистка дескрипторов и переменных окружения (`clearenv`).
+  - [x] Модульные тесты (`tests/catbox_tests.cpp`) и CI-пайплайн GitHub Actions.
 
 - [ ] **Этап 2: Контроль ресурсов и cgroups v2**
   - [ ] Автоматическое создание cgroup в `/sys/fs/cgroup/catbox/<id>`.

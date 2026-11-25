@@ -17,6 +17,14 @@ public:
     void close_read();
     void close_write();
 
+    int read_fd() const noexcept {
+        return fds_[0];
+    }
+
+    int write_fd() const noexcept {
+        return fds_[1];
+    }
+
 private:
     int fds_[2]{-1, -1};
 };

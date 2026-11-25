@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-debug-asan-ubsan
+            cxx: g++
+            build_type: Debug
+            extra_flags: -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          - name: clang-debug-asan-ubsan
+            cxx: clang++
+            build_type: Debug
+            extra_flags: -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          - name: gcc-release
+            cxx: g++
+            build_type: Release
+            extra_flags: ""
+          - name: clang-release
+            cxx: clang++
+            build_type: Release
+            extra_flags: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libcap-dev clang
+
+      - name: Configure (${{ matrix.name }})
+        env:
+          CXX: ${{ matrix.cxx }}
+        run: >
+          cmake -B build
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          ${{ matrix.extra_flags }}
+
+      - name: Build (${{ matrix.name }})
+        run: cmake --build build --parallel
+
+      - name: Run unit tests (${{ matrix.name }})
+        run: ctest --test-dir build --output-on-failure
+
+  smoke-container:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libcap-dev curl
+
+      - name: Build Release
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Verify CLI without root
+        run: |
+          ./build/catbox --help >/dev/null
+          ./build/catbox --version >/dev/null
+          ./build/catbox run --help >/dev/null
+          if ./build/catbox run --rootfs /tmp /bin/true 2>/dev/null; then
+            echo "Expected non-root catbox run to fail"
+            exit 1
+          fi
+
+      - name: Fetch BusyBox rootfs
+        run: |
+          chmod +x scripts/fetch_rootfs.sh
+          ./scripts/fetch_rootfs.sh
+
+      - name: Container isolation smoke tests
+        run: |
+          HOST_OUT="$(sudo ./build/catbox run --rootfs .rootfs/busybox --hostname ci-box /bin/hostname)"
+          test "${HOST_OUT}" = "ci-box"
+
+          PID_OUT="$(sudo ./build/catbox run --rootfs .rootfs/busybox /bin/sh -c 'echo $$')"
+          test "${PID_OUT}" = "1"
+
+          if sudo ./build/catbox run --rootfs .rootfs/busybox /bin/test -e /.pivot_old; then
+            echo "Unexpected /.pivot_old inside container"
+            exit 1
+          fi
+
+          ENV_OUT="$(sudo env CATBOX_LEAK_TEST=secret ./build/catbox run --rootfs .rootfs/busybox /bin/env)"
+          if printf '%s\n' "${ENV_OUT}" | grep -q "CATBOX_LEAK_TEST"; then
+            echo "Host environment variable leaked into container"
+            exit 1
+          fi
+          printf '%s\n' "${ENV_OUT}" | grep -q '^HOME=/root$'
+
+          SEP_OUT="$(sudo ./build/catbox run --rootfs .rootfs/busybox -- /bin/echo -n ok)"
+          test "${SEP_OUT}" = "ok"
