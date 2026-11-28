@@ -107,3 +107,7 @@ jobs:
 
           SEP_OUT="$(sudo ./build/catbox run --rootfs .rootfs/busybox -- /bin/echo -n ok)"
           test "${SEP_OUT}" = "ok"
+
+          CG_OUT="$(sudo ./build/catbox run --id ci-cg-test --rootfs .rootfs/busybox /bin/cat /proc/1/cgroup)"
+          printf '%s\n' "${CG_OUT}" | grep -q '/catbox/ci-cg-test$'
+          test ! -d /sys/fs/cgroup/catbox/ci-cg-test

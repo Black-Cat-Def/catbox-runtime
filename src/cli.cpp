@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "cgroup.hpp"
 #include <climits>
 #include <cstddef>
 #include <iostream>
@@ -25,13 +26,13 @@ bool is_hostname_char(char ch) {
            ch == '.';
 }
 
-} // namespace
+}
 
 void print_help() {
-    std::cout << "catbox — легковесный контейнерный рантайм на C++17 для Linux\n\n"
+    std::cout << "catbox — контейнерный рантайм для Linux (C++17, namespaces, pivot_root, cgroups v2)\n\n"
               << "Использование:\n"
-              << "  catbox run [OPTIONS] --rootfs <PATH> [--] <COMMAND> [ARGS...]   Запуск процесса в контейнере\n"
-              << "  catbox run --help, -h                                            Справка по команде run\n"
+              << "  catbox run [OPTIONS] --rootfs <PATH> [--] <COMMAND> [ARGS...]   Запуск процесса в изолированном контейнере\n"
+              << "  catbox run --help, -h                                            Справка по подкоманде run\n"
               << "  catbox --help, -h                                                Показать общую справку\n"
               << "  catbox --version, -v                                             Показать версию\n";
 }
@@ -40,17 +41,18 @@ void print_run_help() {
     std::cout << "Использование:\n"
               << "  catbox run [OPTIONS] --rootfs <PATH> [--] <COMMAND> [ARGS...]\n\n"
               << "Обязательные параметры:\n"
-              << "  --rootfs <PATH>, --rootfs=<PATH>       Путь к корневой файловой системе контейнера\n\n"
+              << "  --rootfs <PATH>, --rootfs=<PATH>       Путь к каталогу корневой файловой системы (rootfs)\n\n"
               << "Опции:\n"
-              << "  --hostname <NAME>, --hostname=<NAME>   Имя хоста внутри контейнера (по умолчанию: catbox)\n"
-              << "  --verbose                              Выводить диагностические логи рантайма в stderr\n"
-              << "  --new-session                          Создать новую сессию терминала (setsid) в контейнере\n"
+              << "  --id <ID>, --id=<ID>                   Идентификатор контейнера и группы cgroups v2 (по умолчанию: cg-<PID>)\n"
+              << "  --hostname <NAME>, --hostname=<NAME>   Имя хоста в UTS-пространстве имён (по умолчанию: catbox)\n"
+              << "  --verbose                              Выводить диагностические сообщения рантайма в stderr\n"
+              << "  --new-session                          Создать новую сессию терминала (setsid) перед execvp\n"
               << "  --help, -h                             Показать эту справку и выйти\n"
-              << "  --                                     Конец флагов рантайма (далее идёт команда контейнера)\n";
+              << "  --                                     Конец опций рантайма (далее передаётся команда контейнера)\n";
 }
 
 void print_version() {
-    std::cout << "catbox version 0.1.0 (C++17 Linux Container Runtime)\n";
+    std::cout << "catbox 0.1.0 (Linux C++17 container runtime)\n";
 }
 
 bool has_root_privileges() {
@@ -87,6 +89,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
 
     constexpr std::string_view kRootfsPrefix = "--rootfs=";
     constexpr std::string_view kHostnamePrefix = "--hostname=";
+    constexpr std::string_view kIdPrefix = "--id=";
 
     while (i < args.size()) {
         const std::string_view arg = args[i];
@@ -104,7 +107,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             std::string_view value;
             if (arg == "--rootfs") {
                 if (i + 1 >= args.size()) {
-                    std::cerr << "Ошибка: флаг --rootfs требует указания пути.\n";
+                    std::cerr << "catbox: флаг --rootfs требует аргумент\n";
                     return {ParseStatus::Error, std::nullopt};
                 }
                 value = args[i + 1];
@@ -115,7 +118,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             }
 
             if (value.empty()) {
-                std::cerr << "Ошибка: путь --rootfs не может быть пустым.\n";
+                std::cerr << "catbox: путь --rootfs не может быть пустым\n";
                 return {ParseStatus::Error, std::nullopt};
             }
             config.rootfs_path = std::string(value);
@@ -123,7 +126,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             std::string_view value;
             if (arg == "--hostname") {
                 if (i + 1 >= args.size()) {
-                    std::cerr << "Ошибка: флаг --hostname требует указания имени хоста.\n";
+                    std::cerr << "catbox: флаг --hostname требует аргумент\n";
                     return {ParseStatus::Error, std::nullopt};
                 }
                 value = args[i + 1];
@@ -134,12 +137,32 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             }
 
             if (!is_valid_hostname(value)) {
-                std::cerr << "Ошибка: некорректное имя хоста '" << value
-                          << "' (допустимо от 1 до " << HOST_NAME_MAX
-                          << " символов: a-z, A-Z, 0-9, '-', '.').\n";
+                std::cerr << "catbox: недопустимое имя хоста '" << value
+                          << "' (ожидается 1.." << HOST_NAME_MAX
+                          << " символов [a-zA-Z0-9.-], без крайних '-' и '.' и без '..')\n";
                 return {ParseStatus::Error, std::nullopt};
             }
             config.hostname = std::string(value);
+        } else if (arg == "--id" || starts_with(arg, kIdPrefix)) {
+            std::string_view value;
+            if (arg == "--id") {
+                if (i + 1 >= args.size()) {
+                    std::cerr << "catbox: флаг --id требует аргумент\n";
+                    return {ParseStatus::Error, std::nullopt};
+                }
+                value = args[i + 1];
+                i += 2;
+            } else {
+                value = arg.substr(kIdPrefix.size());
+                i += 1;
+            }
+
+            if (!is_valid_container_id(value)) {
+                std::cerr << "catbox: недопустимый идентификатор контрольной группы '" << value
+                          << "' (ожидается 1..64 символа [a-zA-Z0-9._-], первый символ не '.' и не '-', без '..')\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            config.container_id = std::string(value);
         } else if (arg == "--verbose") {
             config.verbose = true;
             ++i;
@@ -147,7 +170,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             config.new_session = true;
             ++i;
         } else if (!arg.empty() && arg[0] == '-') {
-            std::cerr << "Ошибка: неизвестный флаг '" << arg << "'.\n";
+            std::cerr << "catbox: неизвестный флаг '" << arg << "'\n";
             return {ParseStatus::Error, std::nullopt};
         } else {
             break;
@@ -160,16 +183,16 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     }
 
     if (config.rootfs_path.empty()) {
-        std::cerr << "Ошибка: не указан обязательный параметр --rootfs <PATH>.\n";
+        std::cerr << "catbox: не указан обязательный параметр --rootfs <PATH>\n";
         return {ParseStatus::Error, std::nullopt};
     }
 
     if (config.command.empty()) {
-        std::cerr << "Ошибка: не указана команда для запуска внутри контейнера.\n";
+        std::cerr << "catbox: не указана команда для выполнения в контейнере\n";
         return {ParseStatus::Error, std::nullopt};
     }
 
     return {ParseStatus::Ok, std::move(config)};
 }
 
-} // namespace catbox
+}

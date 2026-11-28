@@ -11,7 +11,7 @@ namespace catbox {
 SyncPipe::SyncPipe() {
     if (::pipe2(fds_, O_CLOEXEC) < 0) {
         throw std::runtime_error(
-            "Не удалось создать канал синхронизации pipe2: " + std::string(std::strerror(errno))
+            "pipe2(O_CLOEXEC): " + std::string(std::strerror(errno))
         );
     }
 }
@@ -49,14 +49,14 @@ void SyncPipe::wait_proceed() {
         }
         if (bytes == 0) {
             throw std::runtime_error(
-                "Канал синхронизации закрыт до получения сигнала подтверждения (EOF)"
+                "преждевременное закрытие канала синхронизации IPC (получен EOF до байта разблокировки)"
             );
         }
         if (errno == EINTR) {
             continue;
         }
         throw std::runtime_error(
-            "Ошибка чтения из канала синхронизации: " + std::string(std::strerror(errno))
+            "read() из канала синхронизации IPC: " + std::string(std::strerror(errno))
         );
     }
 }
@@ -73,10 +73,10 @@ void SyncPipe::notify_proceed() {
         }
         if (bytes < 0) {
             throw std::runtime_error(
-                "Ошибка отправки сигнала подтверждения в pipe: " + std::string(std::strerror(errno))
+                "write() в канал синхронизации IPC: " + std::string(std::strerror(errno))
             );
         }
-        throw std::runtime_error("Не удалось записать байт подтверждения в pipe");
+        throw std::runtime_error("неполная запись байта синхронизации в канал IPC");
     }
 }
 
@@ -94,4 +94,4 @@ void SyncPipe::close_write() {
     }
 }
 
-} // namespace catbox
+}

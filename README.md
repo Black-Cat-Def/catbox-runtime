@@ -1,6 +1,6 @@
 # catbox
 
-Легковесный контейнерный рантайм на C++17 для Linux, реализующий изоляцию процессов и файловой системы на базе механизмов ядра (Namespaces, `pivot_root`). В следующих этапах дорожной карты проект расширяется поддержкой cgroups v2, спецификации OCI (`config.json`), сброса capabilities и сбором телеметрии.
+Легковесный контейнерный рантайм на C++17 для Linux, реализующий изоляцию процессов и файловой системы на базе механизмов ядра (Namespaces, `pivot_root`) и управление жизненным циклом контрольных групп cgroups v2. В следующих шагах дорожной карты проект расширяется поддержкой квот ресурсов (`memory.max`, `cpu.max`, `pids.max`), спецификации OCI (`config.json`), сброса capabilities и сбором телеметрии.
 
 Проект исследует и реализует низкоуровневые примитивы операционной системы Linux, лежащие в основе промышленных OCI-рантаймов (`runc`, `crun`), без использования сторонних демонов (демонических прослоек вроде `dockerd`).
 
@@ -15,20 +15,22 @@ sequenceDiagram
     autonumber
     actor User as Пользователь / CLI
     participant Supervisor as Родитель (Supervisor)
+    participant Cgroup as cgroups v2 (/sys/fs/cgroup/catbox)
     participant Pipe as IPC Канал (SyncPipe)
     participant Container as Потомок (Container Init)
     
     User->>Supervisor: catbox run [OPTIONS] --rootfs <PATH> [--] <CMD>
-    Supervisor->>Supervisor: Разбор CLI, валидация hostname и проверка geteuid == 0
+    Supervisor->>Supervisor: Разбор CLI, валидация hostname/id и проверка EUID == 0
     Supervisor->>Supervisor: Выделение 4 МБ стека с guard page (MmapStack: mmap + mprotect)
     Supervisor->>Pipe: Создание канала pipe2(O_CLOEXEC)
     Supervisor->>Container: clone(CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC)
     activate Container
-    Supervisor->>Supervisor: ScopedChildProcess + ScopedParentSignals (SIGPIPE/SIGTERM/SIGHUP/SIGINT)
+    Supervisor->>Supervisor: ScopedChildProcess + ScopedParentSignals
     Container->>Container: prctl(PR_SET_PDEATHSIG, SIGKILL)
     Container->>Pipe: wait_proceed() (блокирующее ожидание)
     
-    Note over Supervisor: [Этап 2] Создание cgroups v2 и запись PID
+    Supervisor->>Cgroup: statfs(CGROUP2_SUPER_MAGIC) + mkdir /sys/fs/cgroup/catbox/<id>
+    Supervisor->>Cgroup: Запись host PID потомка в cgroup.procs
     Supervisor->>Pipe: notify_proceed() (байт разблокировки)
     
     Container->>Container: setsid() (если --new-session или stdin не TTY)
@@ -44,6 +46,7 @@ sequenceDiagram
     
     Container-->>Supervisor: exit(code)
     deactivate Container
+    Supervisor->>Cgroup: RAII rmdir(/sys/fs/cgroup/catbox/<id>)
     Supervisor->>Supervisor: RAII-очистка стека/сигналов и возврат кода выхода
     Supervisor-->>User: Завершение работы
 ```
@@ -58,24 +61,28 @@ catbox/
 ├── .github/workflows/ci.yml   # GitHub Actions CI: сборка GCC/Clang (ASan/UBSan), CTest, smoke-тесты
 ├── CMakeLists.txt             # Конфигурация сборки CMake (C++17, catbox_core, строгие флаги)
 ├── include/
+│   ├── cgroup.hpp             # Валидация ID и RAII-менеджер контрольных групп cgroups v2
 │   ├── cli.hpp                # Типы результата парсинга и интерфейс CLI
 │   ├── container.hpp          # Структура конфигурации ContainerConfig
 │   ├── isolation.hpp          # Интерфейс изоляции и порождения процессов
 │   └── sync.hpp               # RAII-обертка над IPC-каналом синхронизации (pipe2)
 ├── src/
-│   ├── cli.cpp                # Разбор флагов CLI и валидация имени хоста
+│   ├── cgroup.cpp             # Работа с cgroupfs v2 (statfs, mkdir, cgroup.procs, rmdir)
+│   ├── cli.cpp                # Разбор флагов CLI и валидация имени хоста / ID
 │   ├── isolation.cpp          # RAII-супервайзер, clone, pivot_root, очистка FD/env, execvp
 │   ├── main.cpp               # Точка входа в утилиту
 │   └── sync.cpp               # Реализация SyncPipe с обработкой EINTR и errno
 ├── tests/
-│   └── catbox_tests.cpp       # Модульные тесты (CLI, hostname, SyncPipe, валидация rootfs)
+│   └── catbox_tests.cpp       # Модульные тесты (CLI, ID/hostname, SyncPipe, CgroupManager, rootfs)
 └── scripts/
     └── fetch_rootfs.sh        # Загрузка и SHA-256 проверка минимального rootfs (BusyBox)
 ```
 
 ---
 
-## Ключевые компоненты изоляции (Этап 1 — Готов)
+## Реализованные компоненты
+
+### Этап 1: Базовая изоляция и запуск процессов (Готов)
 
 1. **Изоляция пространств имён (Namespaces):**
    - **PID (`CLONE_NEWPID`)** — отдельное дерево процессов. Первый запущенный внутри контейнера процесс получает `PID = 1`.
@@ -97,8 +104,12 @@ catbox/
 4. **Синхронизация процессов (IPC `SyncPipe`):**
    - Гарантирует отсутствие гонки (race condition) между родителем и потомком на базе `pipe2(O_CLOEXEC)` с повтором системных вызовов при `EINTR` и детализацией ошибок `errno`.
 
-5. **Запуск команд (`execvp`):**
-   - Безопасное замещение процесса контейнера целевым исполняемым файлом без загрязнения `stdout` контейнера диагностикой рантайма (логи выводятся в `stderr` только с флагом `--verbose`).
+### Этап 2, шаг 1: Жизненный цикл cgroups v2 и привязка PID (Готов)
+
+* **Проверка unified hierarchy:** проверка типа ФС в `/sys/fs/cgroup` через `statfs` (`CGROUP2_SUPER_MAGIC`) для явной диагностики отсутствия cgroups v2.
+* **Изолированная контрольная группа (`CgroupManager`):** создание `/sys/fs/cgroup/catbox/<id>` (идентификатор задаётся флагом `--id` или формируется автоматически как `cg-<PID>`) без перезаписи уже активной группы (`EEXIST`).
+* **Безопасная привязка процесса:** запись хостового PID потомка в `cgroup.procs` выполняется до разблокировки `SyncPipe`, поэтому целевая команда с момента `execvp` уже находится внутри контрольной группы.
+* **RAII-очистка:** удаление `/sys/fs/cgroup/catbox/<id>` через `rmdir` выполняется автоматически после завершения и сбора (`waitpid`) дочернего процесса, включая аварийные ветки с исключениями.
 
 ---
 
@@ -108,7 +119,7 @@ catbox/
   *На Windows разработка и запуск производятся через **WSL2** (Ubuntu).*
 - **Компилятор:** GCC $\ge$ 8 или Clang $\ge$ 7 с поддержкой C++17.
 - **Система сборки:** CMake $\ge$ 3.16.
-- **Привилегии:** Права суперпользователя (`root` / `sudo`) для вызовов `clone`, `pivot_root` и `mount`.
+- **Привилегии:** Права суперпользователя (`EUID 0` / `sudo`) для вызовов `clone`, `pivot_root`, `mount` и управления `/sys/fs/cgroup`.
 
 ---
 
@@ -149,11 +160,11 @@ sudo cmake --install build
 # Просмотр опций команды run (без прав root)
 catbox run --help
 
-# Запуск интерактивного шелла с собственным именем хоста
-sudo catbox run --rootfs .rootfs/busybox --hostname mybox /bin/sh
+# Запуск интерактивного шелла с собственным именем хоста и ID cgroup
+sudo catbox run --id mybox --rootfs .rootfs/busybox --hostname mybox /bin/sh
 
-# С отладочными логами рантайма в stderr и разделителем '--' перед командой
-sudo catbox run --verbose --rootfs .rootfs/busybox --hostname=mybox -- /bin/sh -c "hostname && ps"
+# С диагностикой рантайма в stderr и разделителем '--' перед командой
+sudo catbox run --verbose --rootfs .rootfs/busybox --hostname=mybox -- /bin/sh -c "hostname && cat /proc/1/cgroup"
 
 # В новой терминальной сессии (setsid)
 sudo catbox run --new-session --rootfs .rootfs/busybox /bin/sh
@@ -163,6 +174,9 @@ sudo catbox run --new-session --rootfs .rootfs/busybox /bin/sh
 ```sh
 / # hostname
 mybox
+
+/ # cat /proc/1/cgroup
+0::/catbox/mybox
 
 / # ps
 PID   USER     TIME  COMMAND
@@ -193,12 +207,11 @@ drwxr-xr-x    2 root     root          4096 sys
   - [x] Модульные тесты (`tests/catbox_tests.cpp`) и CI-пайплайн GitHub Actions.
 
 - [ ] **Этап 2: Контроль ресурсов и cgroups v2**
-  - [ ] Автоматическое создание cgroup в `/sys/fs/cgroup/catbox/<id>`.
-  - [ ] Ограничение оперативной памяти (`memory.max`).
-  - [ ] Ограничение процессорного времени (`cpu.max`).
-  - [ ] Ограничение числа процессов для защиты от fork-бомб (`pids.max`).
-  - [ ] Привязка PID потомка в `cgroup.procs` до разблокировки `SyncPipe`.
-  - [ ] RAII-очистка директории cgroup при завершении контейнера.
+  - [x] Валидация unified hierarchy (`CGROUP2_SUPER_MAGIC`), создание `/sys/fs/cgroup/catbox/<id>`, запись PID в `cgroup.procs` до разблокировки `SyncPipe` и RAII-удаление контрольной группы.
+  - [ ] Делегирование контроллеров (`cgroup.subtree_control`: `memory`, `cpu`, `pids`) и проверка их доступности на хосте.
+  - [ ] Ограничение оперативной памяти (`memory.max`, флаг `--memory`).
+  - [ ] Ограничение процессорного времени (`cpu.max`, флаг `--cpu`).
+  - [ ] Ограничение числа процессов для защиты от fork-бомб (`pids.max`, флаг `--pids`).
 
 - [ ] **Этап 3: Поддержка спецификации OCI (config.json) и безопасность**
   - [ ] Интеграция легковесного JSON-парсера (`nlohmann/json`).
@@ -209,7 +222,7 @@ drwxr-xr-x    2 root     root          4096 sys
   - [ ] Безопасное монтирование узлов `/dev` (`null`, `zero`, `urandom`).
 
 - [ ] **Этап 4: Телеметрия, бенчмарки и отчет**
-  - [ ] Сбор метрик ресурсов из cgroupfs (`cpu.stat`, `memory.current`, `memory.peak`).
+  - [ ] Сбор метрик ресурсов из cgroupfs (`cpu.stat`, `memory.current`, `memory.peak`, `pids.current`).
   - [ ] Вывод статистики после завершения работы контейнера.
   - [ ] Стресс-тестирование изоляции и лимитов.
   - [ ] Сравнение времени старта с промышленным `runc`.

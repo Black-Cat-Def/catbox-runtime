@@ -19,6 +19,7 @@ endif()
 
 add_library(catbox_core STATIC
     src/cli.cpp
+    src/cgroup.cpp
     src/sync.cpp
     src/isolation.cpp
 )

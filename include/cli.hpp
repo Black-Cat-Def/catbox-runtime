@@ -25,4 +25,4 @@ bool has_root_privileges();
 bool is_valid_hostname(std::string_view hostname);
 ParseResult parse_run_args(const std::vector<std::string_view>& args);
 
-} // namespace catbox
+}

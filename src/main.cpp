@@ -32,19 +32,19 @@ int main(int argc, char* argv[]) {
         }
 
         if (!catbox::has_root_privileges()) {
-            std::cerr << "Ошибка: Для запуска рантайма требуются права суперпользователя (root).\n"
-                      << "Пожалуйста, используйте: sudo catbox ...\n";
+            std::cerr << "catbox: недостаточные привилегии: для работы с пространствами имён и cgroups v2 требуется EUID 0\n"
+                      << "Запустите команду с правами суперпользователя (например, через sudo).\n";
             return 1;
         }
 
         try {
             return catbox::spawn_container_process(*parse_result.config);
         } catch (const std::exception& e) {
-            std::cerr << "Ошибка: " << e.what() << "\n";
+            std::cerr << "catbox: " << e.what() << "\n";
             return 1;
         }
     }
 
-    std::cerr << "Ошибка: неизвестная команда '" << args[1] << "'. Используйте --help для справки.\n";
+    std::cerr << "catbox: неизвестная подкоманда '" << args[1] << "' (см. 'catbox --help')\n";
     return 1;
 }

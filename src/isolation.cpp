@@ -3,6 +3,7 @@
 #endif
 
 #include "isolation.hpp"
+#include "cgroup.hpp"
 #include "sync.hpp"
 
 #include <cerrno>
@@ -11,9 +12,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <sched.h>
 #include <stdexcept>
 #include <string>
@@ -85,7 +88,7 @@ public:
         if (mapping_ == MAP_FAILED) {
             mapping_ = nullptr;
             throw std::runtime_error(
-                "Не удалось выделить память под стек процесса: " + std::string(std::strerror(errno))
+                "mmap() для стека дочернего процесса: " + std::string(std::strerror(errno))
             );
         }
 
@@ -94,7 +97,7 @@ public:
             ::munmap(mapping_, total_size_);
             mapping_ = nullptr;
             throw std::runtime_error(
-                "Не удалось защитить guard page стека (mprotect): " + std::string(std::strerror(saved_errno))
+                "mprotect(PROT_NONE) для защитной страницы стека: " + std::string(std::strerror(saved_errno))
             );
         }
     }
@@ -138,7 +141,7 @@ public:
 
     int wait() {
         if (!active_) {
-            throw std::runtime_error("Повторное ожидание уже завершенного дочернего процесса");
+            throw std::runtime_error("повторный вызов waitpid() для уже завершённого процесса");
         }
 
         int status = 0;
@@ -148,7 +151,7 @@ public:
             }
             const int saved_errno = errno;
             throw std::runtime_error(
-                "Ошибка при ожидании дочернего процесса: " + std::string(std::strerror(saved_errno))
+                "waitpid(): " + std::string(std::strerror(saved_errno))
             );
         }
 
@@ -215,7 +218,7 @@ private:
             count_ = 0;
             g_child_pid = -1;
             throw std::runtime_error(
-                "Не удалось настроить обработчик сигнала: " + std::string(std::strerror(saved_errno))
+                "sigaction(): " + std::string(std::strerror(saved_errno))
             );
         }
 
@@ -228,12 +231,12 @@ private:
 
 void setup_uts_namespace(const std::string& hostname) {
     if (hostname.empty()) {
-        throw std::runtime_error("Имя хоста контейнера не может быть пустым");
+        throw std::runtime_error("имя хоста UTS-пространства имён не может быть пустым");
     }
 
     if (::sethostname(hostname.data(), hostname.size()) < 0) {
         throw std::runtime_error(
-            "Не удалось установить имя хоста (" + hostname + "): " + std::string(std::strerror(errno))
+            "sethostname(\"" + hostname + "\"): " + std::string(std::strerror(errno))
         );
     }
 }
@@ -241,51 +244,51 @@ void setup_uts_namespace(const std::string& hostname) {
 void setup_mount_namespace(const std::string& rootfs_path_str) {
     if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) < 0) {
         throw std::runtime_error(
-            "Ошибка настройки MS_PRIVATE для монтирования: " + std::string(std::strerror(errno))
+            "mount(\"/\", MS_REC | MS_PRIVATE): " + std::string(std::strerror(errno))
         );
     }
 
     if (::mount(rootfs_path_str.c_str(), rootfs_path_str.c_str(), nullptr, MS_BIND | MS_REC, nullptr) < 0) {
         throw std::runtime_error(
-            "Ошибка bind mount rootfs (" + rootfs_path_str + "): " + std::string(std::strerror(errno))
+            "mount(\"" + rootfs_path_str + "\", MS_BIND | MS_REC): " + std::string(std::strerror(errno))
         );
     }
 
     if (::chdir(rootfs_path_str.c_str()) < 0) {
         throw std::runtime_error(
-            "Не удалось перейти в директорию rootfs (" + rootfs_path_str + "): " +
-            std::string(std::strerror(errno))
+            "chdir(\"" + rootfs_path_str + "\"): " + std::string(std::strerror(errno))
         );
     }
 
     if (::syscall(SYS_pivot_root, ".", ".") < 0) {
         throw std::runtime_error(
-            "Системный вызов pivot_root(\".\", \".\") завершился ошибкой: " +
-            std::string(std::strerror(errno))
+            "pivot_root(\".\", \".\"): " + std::string(std::strerror(errno))
         );
     }
 
     if (::umount2(".", MNT_DETACH) < 0) {
         throw std::runtime_error(
-            "Не удалось отмонтировать старый корень (umount2 \".\"): " +
-            std::string(std::strerror(errno))
+            "umount2(\".\", MNT_DETACH): " + std::string(std::strerror(errno))
         );
     }
 
     if (::chdir("/") < 0) {
         throw std::runtime_error(
-            "Не удалось перейти в новый корень (chdir /): " + std::string(std::strerror(errno))
+            "chdir(\"/\"): " + std::string(std::strerror(errno))
         );
     }
 
     std::error_code ec;
     std::filesystem::create_directories("/proc", ec);
     if (ec && !std::filesystem::exists("/proc", ec)) {
-        throw std::runtime_error("Не удалось создать директорию /proc: " + ec.message());
+        throw std::runtime_error("create_directories(\"/proc\"): " + ec.message());
     }
 
     if (::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) < 0) {
-        throw std::runtime_error("Не удалось смонтировать /proc: " + std::string(std::strerror(errno)));
+        throw std::runtime_error(
+            "mount(\"proc\", \"/proc\", \"proc\", MS_NOSUID | MS_NODEV | MS_NOEXEC): " +
+            std::string(std::strerror(errno))
+        );
     }
 }
 
@@ -299,8 +302,7 @@ void close_extra_fds() {
     DIR* dir = ::opendir("/proc/self/fd");
     if (dir == nullptr) {
         throw std::runtime_error(
-            "Не удалось открыть /proc/self/fd для закрытия унаследованных дескрипторов: " +
-            std::string(std::strerror(errno))
+            "opendir(\"/proc/self/fd\"): " + std::string(std::strerror(errno))
         );
     }
 
@@ -315,7 +317,7 @@ void close_extra_fds() {
                 const int saved_errno = errno;
                 ::closedir(dir);
                 throw std::runtime_error(
-                    "Ошибка чтения /proc/self/fd: " + std::string(std::strerror(saved_errno))
+                    "readdir(\"/proc/self/fd\"): " + std::string(std::strerror(saved_errno))
                 );
             }
             break;
@@ -353,7 +355,7 @@ void sanitize_environment() {
         : std::string("xterm-256color");
 
     if (::clearenv() != 0) {
-        throw std::runtime_error("Не удалось очистить переменные окружения контейнера (clearenv)");
+        throw std::runtime_error("clearenv() вернул ошибку при очистке окружения процесса");
     }
 
     const struct {
@@ -370,8 +372,7 @@ void sanitize_environment() {
     for (const auto& entry : env_vars) {
         if (::setenv(entry.name, entry.value, 1) < 0) {
             throw std::runtime_error(
-                "Не удалось установить переменную окружения " + std::string(entry.name) + ": " +
-                std::string(std::strerror(errno))
+                "setenv(\"" + std::string(entry.name) + "\"): " + std::string(std::strerror(errno))
             );
         }
     }
@@ -379,7 +380,7 @@ void sanitize_environment() {
 
 [[noreturn]] void execute_command(const std::vector<std::string>& command) {
     if (command.empty()) {
-        std::cerr << "[catbox] Ошибка: команда для запуска пуста\n";
+        std::cerr << "catbox [init]: не передана команда для execvp()\n";
         ::_exit(1);
     }
 
@@ -392,7 +393,7 @@ void sanitize_environment() {
 
     ::execvp(argv[0], argv.data());
 
-    std::cerr << "[catbox] Ошибка при запуске '" << argv[0] << "': "
+    std::cerr << "catbox [init]: execvp(\"" << argv[0] << "\"): "
               << std::strerror(errno) << "\n";
     ::_exit(127);
 }
@@ -404,7 +405,7 @@ int child_entrypoint(void* arg) {
     try {
         if (::prctl(PR_SET_PDEATHSIG, SIGKILL) < 0) {
             throw std::runtime_error(
-                "Не удалось настроить PR_SET_PDEATHSIG: " + std::string(std::strerror(errno))
+                "prctl(PR_SET_PDEATHSIG, SIGKILL): " + std::string(std::strerror(errno))
             );
         }
 
@@ -414,7 +415,7 @@ int child_entrypoint(void* arg) {
         if (ctx->config.new_session || ::isatty(STDIN_FILENO) == 0) {
             if (::setsid() < 0) {
                 throw std::runtime_error(
-                    "Не удалось создать новую сессию (setsid): " + std::string(std::strerror(errno))
+                    "setsid(): " + std::string(std::strerror(errno))
                 );
             }
         }
@@ -426,34 +427,34 @@ int child_entrypoint(void* arg) {
 
         execute_command(ctx->config.command);
     } catch (const std::exception& e) {
-        std::cerr << "[catbox] Ошибка внутри контейнера: " << e.what() << "\n";
+        std::cerr << "catbox [init]: " << e.what() << "\n";
         ::_exit(1);
     } catch (...) {
-        std::cerr << "[catbox] Неизвестная ошибка внутри контейнера\n";
+        std::cerr << "catbox [init]: необработанное исключение при инициализации контейнера\n";
         ::_exit(1);
     }
 
     return 1;
 }
 
-} // namespace
+}
 
 int spawn_container_process(const ContainerConfig& config) {
     std::error_code ec;
     if (!std::filesystem::exists(config.rootfs_path, ec)) {
-        throw std::runtime_error("Указанный путь rootfs не существует: " + config.rootfs_path);
+        throw std::runtime_error("путь rootfs не существует: " + config.rootfs_path);
     }
 
     const std::filesystem::path canonical_rootfs = std::filesystem::canonical(config.rootfs_path, ec);
     if (ec) {
         throw std::runtime_error(
-            "Не удалось разрешить путь rootfs (" + config.rootfs_path + "): " + ec.message()
+            "canonical(\"" + config.rootfs_path + "\"): " + ec.message()
         );
     }
 
     if (!std::filesystem::is_directory(canonical_rootfs, ec)) {
         throw std::runtime_error(
-            "Указанный rootfs не является директорией: " + canonical_rootfs.string()
+            "путь rootfs не является каталогом: " + canonical_rootfs.string()
         );
     }
 
@@ -469,16 +470,26 @@ int spawn_container_process(const ContainerConfig& config) {
 
     if (child_pid < 0) {
         throw std::runtime_error(
-            "Системный вызов clone завершился ошибкой: " + std::string(std::strerror(errno))
+            "clone(CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC): " +
+            std::string(std::strerror(errno))
         );
     }
 
+    std::optional<CgroupManager> cgroup;
     ScopedChildProcess child(child_pid);
     ScopedParentSignals signal_guard(child_pid, resolved_config.new_session);
 
     if (resolved_config.verbose) {
-        std::cerr << "[catbox] Процесс контейнера успешно порожден (хостовый PID=" << child_pid << ")\n";
+        std::cerr << "catbox [info]: создан процесс инициализации контейнера (PID в пространстве имён хоста: "
+                  << child_pid << ")\n";
     }
+
+    const std::string effective_id = resolved_config.container_id.empty()
+        ? ("cg-" + std::to_string(static_cast<long>(child_pid)))
+        : resolved_config.container_id;
+
+    cgroup.emplace(effective_id, resolved_config.verbose);
+    cgroup->attach_process(child_pid);
 
     sync_pipe.close_read();
     sync_pipe.notify_proceed();
@@ -487,4 +498,4 @@ int spawn_container_process(const ContainerConfig& config) {
     return child.wait();
 }
 
-} // namespace catbox
+}

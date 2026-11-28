@@ -29,4 +29,4 @@ private:
     int fds_[2]{-1, -1};
 };
 
-} // namespace catbox
+}

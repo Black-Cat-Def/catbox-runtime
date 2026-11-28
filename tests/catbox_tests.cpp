@@ -1,3 +1,4 @@
+#include "cgroup.hpp"
 #include "cli.hpp"
 #include "isolation.hpp"
 #include "sync.hpp"
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -27,7 +29,7 @@ void expect(bool condition, const char* expr, int line) {
         ++g_passed;
     } else {
         ++g_failed;
-        std::cerr << "[FAIL] строка " << line << ": условие не выполнено (" << expr << ")\n";
+        std::cerr << "[FAIL] строка " << line << ": проверка не пройдена (" << expr << ")\n";
     }
 }
 
@@ -71,6 +73,25 @@ private:
     std::filesystem::path path_;
 };
 
+class TempDirGuard {
+public:
+    explicit TempDirGuard(std::filesystem::path dir_path) : path_(std::move(dir_path)) {}
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+
+    TempDirGuard(const TempDirGuard&) = delete;
+    TempDirGuard& operator=(const TempDirGuard&) = delete;
+
+    const std::filesystem::path& path() const noexcept {
+        return path_;
+    }
+
+private:
+    std::filesystem::path path_;
+};
+
 void test_hostname_validation() {
     CATBOX_EXPECT(catbox::is_valid_hostname("catbox"));
     CATBOX_EXPECT(catbox::is_valid_hostname("my-box-01"));
@@ -90,6 +111,21 @@ void test_hostname_validation() {
     CATBOX_EXPECT(!catbox::is_valid_hostname("bad/name"));
 }
 
+void test_container_id_validation() {
+    CATBOX_EXPECT(catbox::is_valid_container_id("cg-1"));
+    CATBOX_EXPECT(catbox::is_valid_container_id("box_01.test"));
+    CATBOX_EXPECT(catbox::is_valid_container_id("a"));
+    CATBOX_EXPECT(catbox::is_valid_container_id(std::string(std::size_t{64}, 'a')));
+
+    CATBOX_EXPECT(!catbox::is_valid_container_id(""));
+    CATBOX_EXPECT(!catbox::is_valid_container_id(std::string(std::size_t{65}, 'a')));
+    CATBOX_EXPECT(!catbox::is_valid_container_id(".bad"));
+    CATBOX_EXPECT(!catbox::is_valid_container_id("-bad"));
+    CATBOX_EXPECT(!catbox::is_valid_container_id("a..b"));
+    CATBOX_EXPECT(!catbox::is_valid_container_id("a/b"));
+    CATBOX_EXPECT(!catbox::is_valid_container_id("bad id"));
+}
+
 void test_cli_parsing_valid() {
     {
         const std::vector<std::string_view> args{
@@ -101,6 +137,7 @@ void test_cli_parsing_valid() {
         if (res.config.has_value()) {
             CATBOX_EXPECT(res.config->rootfs_path == "/tmp/rootfs");
             CATBOX_EXPECT(res.config->hostname == "catbox");
+            CATBOX_EXPECT(res.config->container_id.empty());
             CATBOX_EXPECT(!res.config->verbose);
             CATBOX_EXPECT(!res.config->new_session);
             CATBOX_EXPECT(res.config->command.size() == 3);
@@ -112,7 +149,7 @@ void test_cli_parsing_valid() {
 
     {
         const std::vector<std::string_view> args{
-            "catbox", "run", "--rootfs=/var/rootfs", "--hostname=box-1",
+            "catbox", "run", "--rootfs=/var/rootfs", "--hostname=box-1", "--id=cg_box.1",
             "--verbose", "--new-session", "/bin/true"
         };
         const catbox::ParseResult res = catbox::parse_run_args(args);
@@ -121,6 +158,7 @@ void test_cli_parsing_valid() {
         if (res.config.has_value()) {
             CATBOX_EXPECT(res.config->rootfs_path == "/var/rootfs");
             CATBOX_EXPECT(res.config->hostname == "box-1");
+            CATBOX_EXPECT(res.config->container_id == "cg_box.1");
             CATBOX_EXPECT(res.config->verbose);
             CATBOX_EXPECT(res.config->new_session);
             CATBOX_EXPECT(res.config->command.size() == 1);
@@ -130,12 +168,13 @@ void test_cli_parsing_valid() {
 
     {
         const std::vector<std::string_view> args{
-            "catbox", "run", "--rootfs", "/tmp/rootfs", "--", "--verbose", "-c"
+            "catbox", "run", "--rootfs", "/tmp/rootfs", "--id", "my-cg", "--", "--verbose", "-c"
         };
         const catbox::ParseResult res = catbox::parse_run_args(args);
         CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
         CATBOX_EXPECT(res.config.has_value());
         if (res.config.has_value()) {
+            CATBOX_EXPECT(res.config->container_id == "my-cg");
             CATBOX_EXPECT(!res.config->verbose);
             CATBOX_EXPECT(res.config->command.size() == 2);
             CATBOX_EXPECT(res.config->command[0] == "--verbose");
@@ -167,6 +206,9 @@ void test_cli_parsing_errors() {
         {"catbox", "run", "--rootfs", "/tmp/r", "--hostname"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--hostname", "", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--hostname=-bad", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--id"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--id=", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--id=.bad", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--unknown-flag", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--"},
@@ -243,6 +285,58 @@ void test_sync_pipe() {
     }
 }
 
+void test_cgroup_manager() {
+    const std::filesystem::path tmp_root =
+        std::filesystem::temp_directory_path() /
+        ("catbox_cg_test_" + std::to_string(static_cast<long>(::getpid())));
+    std::filesystem::create_directories(tmp_root);
+    TempDirGuard dir_guard(tmp_root);
+
+    {
+        bool threw_magic = false;
+        try {
+            catbox::CgroupManager cg("t1", false, tmp_root, true);
+        } catch (const std::runtime_error&) {
+            threw_magic = true;
+        }
+        CATBOX_EXPECT(threw_magic);
+    }
+
+    const std::filesystem::path expected_dir = tmp_root / "catbox" / "box-1";
+    {
+        catbox::CgroupManager cg("box-1", false, tmp_root, false);
+        CATBOX_EXPECT(cg.path() == expected_dir);
+        CATBOX_EXPECT(std::filesystem::is_directory(expected_dir));
+
+        const std::filesystem::path procs_file = expected_dir / "cgroup.procs";
+        {
+            std::ofstream procs_out(procs_file);
+        }
+
+        cg.attach_process(4242);
+
+        std::ifstream procs_in(procs_file);
+        const std::string content(
+            (std::istreambuf_iterator<char>(procs_in)),
+            std::istreambuf_iterator<char>()
+        );
+        CATBOX_EXPECT(content == "4242\n");
+
+        bool threw_duplicate = false;
+        try {
+            catbox::CgroupManager dup("box-1", false, tmp_root, false);
+        } catch (const std::runtime_error&) {
+            threw_duplicate = true;
+        }
+        CATBOX_EXPECT(threw_duplicate);
+
+        std::error_code ec;
+        std::filesystem::remove(procs_file, ec);
+    }
+
+    CATBOX_EXPECT(!std::filesystem::exists(expected_dir));
+}
+
 void test_spawn_validation() {
     {
         catbox::ContainerConfig cfg;
@@ -280,13 +374,15 @@ void test_spawn_validation() {
     }
 }
 
-} // namespace
+}
 
 int main() {
     test_hostname_validation();
+    test_container_id_validation();
     test_cli_parsing_valid();
     test_cli_parsing_errors();
     test_sync_pipe();
+    test_cgroup_manager();
     test_spawn_validation();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";

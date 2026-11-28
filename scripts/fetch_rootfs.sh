@@ -12,13 +12,13 @@ case "${ARCH}" in
         BUSYBOX_SHA256="6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348"
         ;;
     *)
-        echo "Ошибка: архитектура '${ARCH}' не поддерживается скриптом (поддерживается x86_64)." >&2
-        echo "Подготовьте rootfs для вашей архитектуры вручную и укажите путь через --rootfs." >&2
+        echo "fetch_rootfs: архитектура '${ARCH}' не поддерживается (поддерживается x86_64)" >&2
+        echo "fetch_rootfs: подготовьте rootfs вручную и передайте путь через --rootfs <PATH>" >&2
         exit 1
         ;;
 esac
 
-echo "Подготовка корневой файловой системы (rootfs) в ${ROOTFS_DIR}..."
+echo "fetch_rootfs: подготовка rootfs в ${ROOTFS_DIR}"
 
 mkdir -p "${ROOTFS_DIR}/bin" \
          "${ROOTFS_DIR}/dev" \
@@ -40,17 +40,17 @@ EOF
 TMP_BIN="$(mktemp)"
 trap 'rm -f "${TMP_BIN}"' EXIT
 
-echo "Скачивание статически скомпилированного busybox (${ARCH})..."
+echo "fetch_rootfs: загрузка статического бинарника BusyBox (${ARCH})"
 curl -fsSL "${BUSYBOX_URL}" -o "${TMP_BIN}"
 
-echo "Проверка контрольной суммы SHA-256..."
+echo "fetch_rootfs: проверка контрольной суммы SHA-256"
 echo "${BUSYBOX_SHA256}  ${TMP_BIN}" | sha256sum -c -
 
 rm -f "${ROOTFS_DIR}/bin/busybox"
 mv "${TMP_BIN}" "${ROOTFS_DIR}/bin/busybox"
 chmod +x "${ROOTFS_DIR}/bin/busybox"
 
-echo "Создание символических ссылок для всех утилит BusyBox..."
+echo "fetch_rootfs: создание символических ссылок апплетов BusyBox"
 (
     cd "${ROOTFS_DIR}/bin"
     for cmd in $(./busybox --list); do
@@ -58,4 +58,4 @@ echo "Создание символических ссылок для всех �
     done
 )
 
-echo "Rootfs успешно подготовлен в ${ROOTFS_DIR}!"
+echo "fetch_rootfs: rootfs готов: ${ROOTFS_DIR}"
