@@ -111,3 +111,10 @@ jobs:
           CG_OUT="$(sudo ./build/catbox run --id ci-cg-test --rootfs .rootfs/busybox /bin/cat /proc/1/cgroup)"
           printf '%s\n' "${CG_OUT}" | grep -q '/catbox/ci-cg-test$'
           test ! -d /sys/fs/cgroup/catbox/ci-cg-test
+
+          CG_VERBOSE="$(sudo ./build/catbox run --verbose --id ci-cg-ctrl --rootfs .rootfs/busybox /bin/true 2>&1 >/dev/null)"
+          printf '%s\n' "${CG_VERBOSE}" | grep -q 'доступные контроллеры cgroup v2'
+          printf '%s\n' "${CG_VERBOSE}" | grep -q 'memory'
+          printf '%s\n' "${CG_VERBOSE}" | grep -q 'cpu'
+          printf '%s\n' "${CG_VERBOSE}" | grep -q 'pids'
+          test ! -d /sys/fs/cgroup/catbox/ci-cg-ctrl

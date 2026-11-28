@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <linux/magic.h>
+#include <optional>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -28,6 +29,158 @@ bool is_container_id_char(char ch) {
            ch == '-' ||
            ch == '_' ||
            ch == '.';
+}
+
+bool is_ascii_space(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+}
+
+bool contains_controller(const std::vector<std::string>& list, std::string_view name) {
+    for (const auto& item : list) {
+        if (item == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<std::string> read_cgroup_file(const std::filesystem::path& file_path, int& err_out) {
+    err_out = 0;
+    const int fd = ::open(file_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        err_out = errno;
+        return std::nullopt;
+    }
+
+    std::string content;
+    char buf[4096];
+    while (true) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            content.append(buf, static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        err_out = errno;
+        ::close(fd);
+        return std::nullopt;
+    }
+
+    if (::close(fd) < 0) {
+        err_out = errno;
+        return std::nullopt;
+    }
+
+    return content;
+}
+
+bool write_cgroup_file(const std::filesystem::path& file_path, std::string_view payload, int& err_out) {
+    err_out = 0;
+    const int fd = ::open(file_path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        err_out = errno;
+        return false;
+    }
+
+    std::size_t written_total = 0;
+    while (written_total < payload.size()) {
+        const ssize_t n = ::write(
+            fd,
+            payload.data() + written_total,
+            payload.size() - written_total
+        );
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            err_out = errno;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) {
+            err_out = EIO;
+            ::close(fd);
+            return false;
+        }
+        written_total += static_cast<std::size_t>(n);
+    }
+
+    if (::close(fd) < 0) {
+        err_out = errno;
+        return false;
+    }
+
+    return true;
+}
+
+void enable_controllers_in_dir(
+    const std::filesystem::path& dir,
+    bool verbose,
+    std::vector<std::string>* enabled_out
+) {
+    const std::filesystem::path controllers_path = dir / "cgroup.controllers";
+    int read_err = 0;
+    const std::optional<std::string> controllers_raw = read_cgroup_file(controllers_path, read_err);
+    if (!controllers_raw.has_value()) {
+        if (read_err != ENOENT && verbose) {
+            std::cerr << "catbox [warn]: read(\"" << controllers_path.string() << "\"): "
+                      << std::strerror(read_err) << "\n";
+        }
+        return;
+    }
+
+    const std::vector<std::string> available = parse_cgroup_controllers(*controllers_raw);
+
+    const std::filesystem::path subtree_path = dir / "cgroup.subtree_control";
+    int subtree_err = 0;
+    const std::optional<std::string> subtree_raw = read_cgroup_file(subtree_path, subtree_err);
+    const std::vector<std::string> already_enabled = subtree_raw.has_value()
+        ? parse_cgroup_controllers(*subtree_raw)
+        : std::vector<std::string>{};
+
+    constexpr std::string_view kTargetControllers[] = {"memory", "cpu", "pids"};
+    for (const std::string_view ctrl : kTargetControllers) {
+        if (!contains_controller(available, ctrl)) {
+            continue;
+        }
+
+        if (contains_controller(already_enabled, ctrl)) {
+            if (enabled_out != nullptr && !contains_controller(*enabled_out, ctrl)) {
+                enabled_out->emplace_back(ctrl);
+            }
+            continue;
+        }
+
+        const std::string payload = "+" + std::string(ctrl);
+        int write_err = 0;
+        if (write_cgroup_file(subtree_path, payload, write_err)) {
+            if (enabled_out != nullptr && !contains_controller(*enabled_out, ctrl)) {
+                enabled_out->emplace_back(ctrl);
+            }
+        } else if (verbose) {
+            std::cerr << "catbox [warn]: write(\"" << subtree_path.string() << "\", \""
+                      << payload << "\"): " << std::strerror(write_err) << "\n";
+        }
+    }
+}
+
+std::string join_controllers(const std::vector<std::string>& list) {
+    if (list.empty()) {
+        return "нет";
+    }
+    std::string out;
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (i > 0) {
+            out.push_back(' ');
+        }
+        out += list[i];
+    }
+    return out;
 }
 
 }
@@ -53,6 +206,32 @@ bool is_valid_container_id(std::string_view id) {
     }
 
     return true;
+}
+
+std::vector<std::string> parse_cgroup_controllers(std::string_view raw_content) {
+    std::vector<std::string> result;
+    std::size_t pos = 0;
+
+    while (pos < raw_content.size()) {
+        while (pos < raw_content.size() && is_ascii_space(raw_content[pos])) {
+            ++pos;
+        }
+        if (pos >= raw_content.size()) {
+            break;
+        }
+
+        const std::size_t start = pos;
+        while (pos < raw_content.size() && !is_ascii_space(raw_content[pos])) {
+            ++pos;
+        }
+
+        const std::string_view token = raw_content.substr(start, pos - start);
+        if (!contains_controller(result, token)) {
+            result.emplace_back(token);
+        }
+    }
+
+    return result;
 }
 
 CgroupManager::CgroupManager(
@@ -84,24 +263,14 @@ CgroupManager::CgroupManager(
     }
 
     parent_dir_ = mount_root / "catbox";
-    if (::mkdir(parent_dir_.c_str(), 0755U) < 0 && errno != EEXIST) {
-        throw std::runtime_error(
-            "mkdir(\"" + parent_dir_.string() + "\"): " + std::strerror(errno)
-        );
-    }
-
     cgroup_dir_ = parent_dir_ / std::string(container_id);
-    if (::mkdir(cgroup_dir_.c_str(), 0755U) < 0) {
-        throw std::runtime_error(
-            "mkdir(\"" + cgroup_dir_.string() + "\"): " + std::strerror(errno)
-        );
-    }
-
-    active_ = true;
+    delegate_controllers(mount_root, verify_cgroup2_fs);
 
     if (verbose_) {
         std::cerr << "catbox [info]: создана контрольная группа cgroup v2: "
                   << cgroup_dir_.string() << "\n";
+        std::cerr << "catbox [info]: доступные контроллеры cgroup v2 ("
+                  << cgroup_dir_.string() << "): " << join_controllers(controllers_) << "\n";
     }
 }
 
@@ -112,6 +281,7 @@ CgroupManager::~CgroupManager() {
 CgroupManager::CgroupManager(CgroupManager&& other) noexcept
     : parent_dir_(std::move(other.parent_dir_)),
       cgroup_dir_(std::move(other.cgroup_dir_)),
+      controllers_(std::move(other.controllers_)),
       verbose_(other.verbose_),
       active_(other.active_) {
     other.active_ = false;
@@ -123,12 +293,45 @@ CgroupManager& CgroupManager::operator=(CgroupManager&& other) noexcept {
         cleanup();
         parent_dir_ = std::move(other.parent_dir_);
         cgroup_dir_ = std::move(other.cgroup_dir_);
+        controllers_ = std::move(other.controllers_);
         verbose_ = other.verbose_;
         active_ = other.active_;
         other.active_ = false;
         other.verbose_ = false;
     }
     return *this;
+}
+
+void CgroupManager::delegate_controllers(
+    const std::filesystem::path& mount_root,
+    bool verify_cgroup2_fs
+) {
+    enable_controllers_in_dir(mount_root, verbose_, nullptr);
+
+    if (::mkdir(parent_dir_.c_str(), 0755U) < 0 && errno != EEXIST) {
+        throw std::runtime_error(
+            "mkdir(\"" + parent_dir_.string() + "\"): " + std::strerror(errno)
+        );
+    }
+
+    std::vector<std::string> parent_enabled;
+    enable_controllers_in_dir(parent_dir_, verbose_, &parent_enabled);
+
+    if (::mkdir(cgroup_dir_.c_str(), 0755U) < 0) {
+        throw std::runtime_error(
+            "mkdir(\"" + cgroup_dir_.string() + "\"): " + std::strerror(errno)
+        );
+    }
+
+    active_ = true;
+
+    int leaf_err = 0;
+    const std::optional<std::string> leaf_raw = read_cgroup_file(cgroup_dir_ / "cgroup.controllers", leaf_err);
+    if (leaf_raw.has_value()) {
+        controllers_ = parse_cgroup_controllers(*leaf_raw);
+    } else if (!verify_cgroup2_fs) {
+        controllers_ = std::move(parent_enabled);
+    }
 }
 
 void CgroupManager::attach_process(pid_t pid) const {
@@ -140,44 +343,11 @@ void CgroupManager::attach_process(pid_t pid) const {
     }
 
     const std::filesystem::path procs_path = cgroup_dir_ / "cgroup.procs";
-    const int fd = ::open(procs_path.c_str(), O_WRONLY | O_CLOEXEC);
-    if (fd < 0) {
-        throw std::runtime_error(
-            "open(\"" + procs_path.string() + "\", O_WRONLY | O_CLOEXEC): " + std::strerror(errno)
-        );
-    }
-
     const std::string payload = std::to_string(static_cast<long>(pid)) + "\n";
-    std::size_t written_total = 0;
-
-    while (written_total < payload.size()) {
-        const ssize_t n = ::write(
-            fd,
-            payload.data() + written_total,
-            payload.size() - written_total
-        );
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            const int saved_errno = errno;
-            ::close(fd);
-            throw std::runtime_error(
-                "write(\"" + procs_path.string() + "\"): " + std::strerror(saved_errno)
-            );
-        }
-        if (n == 0) {
-            ::close(fd);
-            throw std::runtime_error(
-                "write(\"" + procs_path.string() + "\"): нулевой возврат при записи PID"
-            );
-        }
-        written_total += static_cast<std::size_t>(n);
-    }
-
-    if (::close(fd) < 0) {
+    int write_err = 0;
+    if (!write_cgroup_file(procs_path, payload, write_err)) {
         throw std::runtime_error(
-            "close(\"" + procs_path.string() + "\"): " + std::strerror(errno)
+            "запись PID в \"" + procs_path.string() + "\": " + std::strerror(write_err)
         );
     }
 
@@ -185,6 +355,30 @@ void CgroupManager::attach_process(pid_t pid) const {
         std::cerr << "catbox [info]: процесс PID " << pid << " помещён в "
                   << procs_path.string() << "\n";
     }
+}
+
+bool CgroupManager::has_controller(std::string_view controller) const noexcept {
+    return contains_controller(controllers_, controller);
+}
+
+void CgroupManager::require_controller(std::string_view controller) const {
+    if (!has_controller(controller)) {
+        throw std::runtime_error(
+            "контроллер cgroup v2 '" + std::string(controller) + "' недоступен в " + cgroup_dir_.string()
+        );
+    }
+}
+
+const std::vector<std::string>& CgroupManager::controllers() const noexcept {
+    return controllers_;
+}
+
+CgroupControllerStatus CgroupManager::controller_status() const noexcept {
+    CgroupControllerStatus status;
+    status.memory = has_controller("memory");
+    status.cpu = has_controller("cpu");
+    status.pids = has_controller("pids");
+    return status;
 }
 
 const std::filesystem::path& CgroupManager::path() const noexcept {

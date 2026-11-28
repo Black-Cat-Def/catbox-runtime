@@ -337,6 +337,97 @@ void test_cgroup_manager() {
     CATBOX_EXPECT(!std::filesystem::exists(expected_dir));
 }
 
+void test_cgroup_controller_parsing() {
+    CATBOX_EXPECT(catbox::parse_cgroup_controllers("").empty());
+    CATBOX_EXPECT(catbox::parse_cgroup_controllers("   \t\n\r  ").empty());
+
+    const std::vector<std::string> parsed = catbox::parse_cgroup_controllers(
+        "cpuset  cpu\tio\nmemory\r\npids cpu memory\n"
+    );
+    CATBOX_EXPECT(parsed.size() == 5);
+    if (parsed.size() == 5) {
+        CATBOX_EXPECT(parsed[0] == "cpuset");
+        CATBOX_EXPECT(parsed[1] == "cpu");
+        CATBOX_EXPECT(parsed[2] == "io");
+        CATBOX_EXPECT(parsed[3] == "memory");
+        CATBOX_EXPECT(parsed[4] == "pids");
+    }
+}
+
+void test_cgroup_controller_delegation() {
+    const std::filesystem::path tmp_root =
+        std::filesystem::temp_directory_path() /
+        ("catbox_cg_ctrl_test_" + std::to_string(static_cast<long>(::getpid())));
+    std::filesystem::create_directories(tmp_root / "catbox");
+    TempDirGuard dir_guard(tmp_root);
+
+    {
+        std::ofstream out(tmp_root / "cgroup.controllers");
+        out << "cpuset cpu io memory pids\n";
+    }
+    {
+        std::ofstream out(tmp_root / "cgroup.subtree_control");
+        out << "memory pids\n";
+    }
+    {
+        std::ofstream out(tmp_root / "catbox" / "cgroup.controllers");
+        out << "memory pids\n";
+    }
+    {
+        std::ofstream out(tmp_root / "catbox" / "cgroup.subtree_control");
+        out << "memory\n";
+    }
+
+    const std::filesystem::path leaf_dir = tmp_root / "catbox" / "ctrl-box";
+    {
+        catbox::CgroupManager cg("ctrl-box", false, tmp_root, false);
+        CATBOX_EXPECT(cg.has_controller("memory"));
+        CATBOX_EXPECT(cg.has_controller("pids"));
+        CATBOX_EXPECT(!cg.has_controller("cpu"));
+        CATBOX_EXPECT(cg.controllers().size() == 2);
+
+        const catbox::CgroupControllerStatus ctrl_status = cg.controller_status();
+        CATBOX_EXPECT(ctrl_status.memory);
+        CATBOX_EXPECT(ctrl_status.pids);
+        CATBOX_EXPECT(!ctrl_status.cpu);
+
+        bool memory_ok = true;
+        try {
+            cg.require_controller("memory");
+        } catch (const std::runtime_error&) {
+            memory_ok = false;
+        }
+        CATBOX_EXPECT(memory_ok);
+
+        bool cpu_threw = false;
+        try {
+            cg.require_controller("cpu");
+        } catch (const std::runtime_error&) {
+            cpu_threw = true;
+        }
+        CATBOX_EXPECT(cpu_threw);
+    }
+
+    CATBOX_EXPECT(!std::filesystem::exists(leaf_dir));
+
+    {
+        std::ifstream root_sub(tmp_root / "cgroup.subtree_control");
+        const std::string root_sub_text(
+            (std::istreambuf_iterator<char>(root_sub)),
+            std::istreambuf_iterator<char>()
+        );
+        CATBOX_EXPECT(root_sub_text.rfind("+cpu", 0) == 0);
+    }
+    {
+        std::ifstream parent_sub(tmp_root / "catbox" / "cgroup.subtree_control");
+        const std::string parent_sub_text(
+            (std::istreambuf_iterator<char>(parent_sub)),
+            std::istreambuf_iterator<char>()
+        );
+        CATBOX_EXPECT(parent_sub_text.rfind("+pids", 0) == 0);
+    }
+}
+
 void test_spawn_validation() {
     {
         catbox::ContainerConfig cfg;
@@ -383,6 +474,8 @@ int main() {
     test_cli_parsing_errors();
     test_sync_pipe();
     test_cgroup_manager();
+    test_cgroup_controller_parsing();
+    test_cgroup_controller_delegation();
     test_spawn_validation();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";
