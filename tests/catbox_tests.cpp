@@ -260,7 +260,7 @@ void test_cli_parsing_valid() {
             CATBOX_EXPECT(res.config->cpu_limit.has_value());
             if (res.config->cpu_limit.has_value()) {
                 CATBOX_EXPECT(res.config->cpu_limit->quota_us == std::uint64_t{50000});
-                CATBOX_EXPECT(res->config->cpu_limit->period_us == std::uint64_t{100000});
+                CATBOX_EXPECT(res.config->cpu_limit->period_us == std::uint64_t{100000});
             }
             CATBOX_EXPECT(res.config->verbose);
             CATBOX_EXPECT(res.config->new_session);
@@ -456,6 +456,7 @@ void test_cgroup_manager() {
     }
 
     CATBOX_EXPECT(!std::filesystem::exists(expected_dir));
+    CATBOX_EXPECT(std::filesystem::is_directory(tmp_root / "catbox"));
 }
 
 void test_cgroup_controller_parsing() {
@@ -572,21 +573,40 @@ void test_cgroup_memory_limit() {
             const std::filesystem::path mem_max = cg.path() / "memory.max";
             {
                 std::ofstream out(mem_max);
-                out << "max\n";
             }
 
             cg.set_memory_limit(std::uint64_t{64} * 1024U * 1024U);
 
-            std::ifstream mem_in(mem_max);
-            const std::string mem_text(
-                (std::istreambuf_iterator<char>(mem_in)),
-                std::istreambuf_iterator<char>()
-            );
-            CATBOX_EXPECT(mem_text == "67108864\n");
+            {
+                std::ifstream mem_in(mem_max);
+                const std::string mem_text(
+                    (std::istreambuf_iterator<char>(mem_in)),
+                    std::istreambuf_iterator<char>()
+                );
+                CATBOX_EXPECT(mem_text == "67108864\n");
+            }
+
+            const long raw_ps = ::sysconf(_SC_PAGESIZE);
+            const std::uint64_t page_size = raw_ps > 0
+                ? static_cast<std::uint64_t>(raw_ps)
+                : std::uint64_t{4096};
+
+            {
+                std::ofstream out(mem_max, std::ios::trunc);
+            }
+            cg.set_memory_limit(page_size + std::uint64_t{100});
+            {
+                std::ifstream mem_in(mem_max);
+                const std::string mem_text(
+                    (std::istreambuf_iterator<char>(mem_in)),
+                    std::istreambuf_iterator<char>()
+                );
+                CATBOX_EXPECT(mem_text == (std::to_string(page_size) + "\n"));
+            }
 
             bool threw_small = false;
             try {
-                cg.set_memory_limit(std::uint64_t{1024});
+                cg.set_memory_limit(page_size - std::uint64_t{1});
             } catch (const std::runtime_error&) {
                 threw_small = true;
             }
@@ -648,7 +668,6 @@ void test_cgroup_cpu_limit() {
             const std::filesystem::path cpu_max = cg.path() / "cpu.max";
             {
                 std::ofstream out(cpu_max);
-                out << "max 100000\n";
             }
 
             cg.set_cpu_limit(std::uint64_t{50000}, std::uint64_t{100000});
@@ -658,7 +677,7 @@ void test_cgroup_cpu_limit() {
                 (std::istreambuf_iterator<char>(cpu_in)),
                 std::istreambuf_iterator<char>()
             );
-            CATBOX_EXPECT(cpu_text.rfind("50000 100000\n", 0) == 0);
+            CATBOX_EXPECT(cpu_text == "50000 100000\n");
 
             bool threw_small_quota = false;
             try {
@@ -718,6 +737,19 @@ void test_cgroup_cpu_limit() {
 }
 
 void test_spawn_validation() {
+    {
+        catbox::ContainerConfig cfg;
+        cfg.rootfs_path = "/";
+        cfg.command = {"/bin/true"};
+        bool threw = false;
+        try {
+            (void)catbox::spawn_container_process(cfg);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CATBOX_EXPECT(threw);
+    }
+
     {
         catbox::ContainerConfig cfg;
         cfg.rootfs_path = "/nonexistent/catbox/rootfs/path_for_test";

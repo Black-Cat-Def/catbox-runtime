@@ -183,6 +183,14 @@ std::string join_controllers(const std::vector<std::string>& list) {
     return out;
 }
 
+std::uint64_t get_cgroup_page_size() noexcept {
+    const long page_size = ::sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) {
+        return 4096U;
+    }
+    return static_cast<std::uint64_t>(page_size);
+}
+
 }
 
 bool is_valid_container_id(std::string_view id) {
@@ -264,7 +272,12 @@ CgroupManager::CgroupManager(
 
     parent_dir_ = mount_root / "catbox";
     cgroup_dir_ = parent_dir_ / std::string(container_id);
-    delegate_controllers(mount_root, verify_cgroup2_fs);
+    try {
+        delegate_controllers(mount_root, verify_cgroup2_fs);
+    } catch (...) {
+        cleanup();
+        throw;
+    }
 
     if (verbose_) {
         std::cerr << "catbox [info]: создана контрольная группа cgroup v2: "
@@ -361,14 +374,25 @@ void CgroupManager::set_memory_limit(std::uint64_t limit_bytes) const {
     if (!active_) {
         throw std::runtime_error("контрольная группа cgroup v2 не инициализирована");
     }
-    if (limit_bytes < 4096U) {
-        throw std::runtime_error("лимит памяти memory.max должен быть не меньше 4096 байт");
+
+    const std::uint64_t page_size = get_cgroup_page_size();
+    if (limit_bytes < page_size) {
+        throw std::runtime_error(
+            "лимит памяти memory.max должен быть не меньше размера страницы (" +
+            std::to_string(page_size) + " байт)"
+        );
     }
 
     require_controller("memory");
 
+    const std::uint64_t aligned_bytes = (limit_bytes / page_size) * page_size;
+    if (aligned_bytes != limit_bytes && verbose_) {
+        std::cerr << "catbox [info]: лимит memory.max выровнен вниз по размеру страницы ("
+                  << page_size << " байт): " << limit_bytes << " -> " << aligned_bytes << " байт\n";
+    }
+
     const std::filesystem::path memory_max_path = cgroup_dir_ / "memory.max";
-    const std::string payload = std::to_string(limit_bytes) + "\n";
+    const std::string payload = std::to_string(aligned_bytes) + "\n";
     int write_err = 0;
     if (!write_cgroup_file(memory_max_path, payload, write_err)) {
         throw std::runtime_error(
@@ -377,7 +401,7 @@ void CgroupManager::set_memory_limit(std::uint64_t limit_bytes) const {
     }
 
     if (verbose_) {
-        std::cerr << "catbox [info]: установлен лимит памяти memory.max=" << limit_bytes
+        std::cerr << "catbox [info]: установлен лимит памяти memory.max=" << aligned_bytes
                   << " байт (" << memory_max_path.string() << ")\n";
     }
 }
@@ -445,9 +469,9 @@ void CgroupManager::cleanup() noexcept {
 
     bool removed = false;
     int last_errno = 0;
-    const struct timespec delay{0, 1000000L};
+    const struct timespec delay{0, 2000000L};
 
-    for (int attempt = 0; attempt < 10; ++attempt) {
+    for (int attempt = 0; attempt < 50; ++attempt) {
         if (::rmdir(cgroup_dir_.c_str()) == 0) {
             removed = true;
             break;
@@ -471,7 +495,6 @@ void CgroupManager::cleanup() noexcept {
                   << cgroup_dir_.string() << "\n";
     }
 
-    (void)::rmdir(parent_dir_.c_str());
     active_ = false;
 }
 

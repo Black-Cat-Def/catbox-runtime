@@ -47,13 +47,22 @@ namespace {
 constexpr std::size_t DEFAULT_STACK_SIZE = 4U * 1024U * 1024U;
 
 volatile sig_atomic_t g_child_pid = -1;
+volatile sig_atomic_t g_term_signals = 0;
 
 extern "C" {
 static void forward_signal_handler(int sig) {
     const int saved_errno = errno;
     const pid_t pid = static_cast<pid_t>(g_child_pid);
     if (pid > 0) {
-        ::kill(pid, sig);
+        int signal_to_send = sig;
+        if (sig == SIGTERM) {
+            const sig_atomic_t next_count = g_term_signals + 1;
+            g_term_signals = next_count;
+            if (next_count >= 2) {
+                signal_to_send = SIGKILL;
+            }
+        }
+        ::kill(pid, signal_to_send);
     }
     errno = saved_errno;
 }
@@ -175,6 +184,7 @@ class ScopedParentSignals {
 public:
     ScopedParentSignals(pid_t child_pid, bool new_session) {
         g_child_pid = static_cast<sig_atomic_t>(child_pid);
+        g_term_signals = 0;
 
         const bool interactive_same_session = (::isatty(STDIN_FILENO) != 0) && !new_session;
 
@@ -191,6 +201,7 @@ public:
             ::sigaction(entry.sig, &entry.old_act, nullptr);
         }
         g_child_pid = -1;
+        g_term_signals = 0;
     }
 
     ScopedParentSignals(const ScopedParentSignals&) = delete;
@@ -217,6 +228,7 @@ private:
             }
             count_ = 0;
             g_child_pid = -1;
+            g_term_signals = 0;
             throw std::runtime_error(
                 "sigaction(): " + std::string(std::strerror(saved_errno))
             );
@@ -456,6 +468,10 @@ int spawn_container_process(const ContainerConfig& config) {
         throw std::runtime_error(
             "путь rootfs не является каталогом: " + canonical_rootfs.string()
         );
+    }
+
+    if (canonical_rootfs == std::filesystem::path("/")) {
+        throw std::runtime_error("корневой каталог хоста '/' не может использоваться в качестве rootfs");
     }
 
     ContainerConfig resolved_config = config;

@@ -15,8 +15,39 @@ namespace catbox {
 
 namespace {
 
+enum class OptionMatch {
+    NoMatch,
+    Matched,
+    MissingValue
+};
+
 bool starts_with(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
+}
+
+OptionMatch parse_value_option(
+    const std::vector<std::string_view>& args,
+    std::size_t& index,
+    std::string_view flag,
+    std::string_view prefix,
+    std::string_view& value_out
+) {
+    const std::string_view arg = args[index];
+    if (arg == flag) {
+        if (index + 1 >= args.size()) {
+            std::cerr << "catbox: флаг " << flag << " требует аргумент\n";
+            return OptionMatch::MissingValue;
+        }
+        value_out = args[index + 1];
+        index += 2;
+        return OptionMatch::Matched;
+    }
+    if (starts_with(arg, prefix)) {
+        value_out = arg.substr(prefix.size());
+        index += 1;
+        return OptionMatch::Matched;
+    }
+    return OptionMatch::NoMatch;
 }
 
 bool is_hostname_char(char ch) {
@@ -226,12 +257,6 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     ContainerConfig config;
     std::size_t i = 2;
 
-    constexpr std::string_view kRootfsPrefix = "--rootfs=";
-    constexpr std::string_view kHostnamePrefix = "--hostname=";
-    constexpr std::string_view kIdPrefix = "--id=";
-    constexpr std::string_view kMemoryPrefix = "--memory=";
-    constexpr std::string_view kCpuPrefix = "--cpu=";
-
     while (i < args.size()) {
         const std::string_view arg = args[i];
 
@@ -244,39 +269,25 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             break;
         }
 
-        if (arg == "--rootfs" || starts_with(arg, kRootfsPrefix)) {
-            std::string_view value;
-            if (arg == "--rootfs") {
-                if (i + 1 >= args.size()) {
-                    std::cerr << "catbox: флаг --rootfs требует аргумент\n";
-                    return {ParseStatus::Error, std::nullopt};
-                }
-                value = args[i + 1];
-                i += 2;
-            } else {
-                value = arg.substr(kRootfsPrefix.size());
-                i += 1;
-            }
-
+        std::string_view value;
+        OptionMatch match = parse_value_option(args, i, "--rootfs", "--rootfs=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
             if (value.empty()) {
                 std::cerr << "catbox: путь --rootfs не может быть пустым\n";
                 return {ParseStatus::Error, std::nullopt};
             }
             config.rootfs_path = std::string(value);
-        } else if (arg == "--hostname" || starts_with(arg, kHostnamePrefix)) {
-            std::string_view value;
-            if (arg == "--hostname") {
-                if (i + 1 >= args.size()) {
-                    std::cerr << "catbox: флаг --hostname требует аргумент\n";
-                    return {ParseStatus::Error, std::nullopt};
-                }
-                value = args[i + 1];
-                i += 2;
-            } else {
-                value = arg.substr(kHostnamePrefix.size());
-                i += 1;
-            }
+            continue;
+        }
 
+        match = parse_value_option(args, i, "--hostname", "--hostname=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
             if (!is_valid_hostname(value)) {
                 std::cerr << "catbox: недопустимое имя хоста '" << value
                           << "' (ожидается 1.." << HOST_NAME_MAX
@@ -284,40 +295,28 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                 return {ParseStatus::Error, std::nullopt};
             }
             config.hostname = std::string(value);
-        } else if (arg == "--id" || starts_with(arg, kIdPrefix)) {
-            std::string_view value;
-            if (arg == "--id") {
-                if (i + 1 >= args.size()) {
-                    std::cerr << "catbox: флаг --id требует аргумент\n";
-                    return {ParseStatus::Error, std::nullopt};
-                }
-                value = args[i + 1];
-                i += 2;
-            } else {
-                value = arg.substr(kIdPrefix.size());
-                i += 1;
-            }
+            continue;
+        }
 
+        match = parse_value_option(args, i, "--id", "--id=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
             if (!is_valid_container_id(value)) {
                 std::cerr << "catbox: недопустимый идентификатор контрольной группы '" << value
                           << "' (ожидается 1..64 символа [a-zA-Z0-9._-], первый символ не '.' и не '-', без '..')\n";
                 return {ParseStatus::Error, std::nullopt};
             }
             config.container_id = std::string(value);
-        } else if (arg == "--memory" || starts_with(arg, kMemoryPrefix)) {
-            std::string_view value;
-            if (arg == "--memory") {
-                if (i + 1 >= args.size()) {
-                    std::cerr << "catbox: флаг --memory требует аргумент\n";
-                    return {ParseStatus::Error, std::nullopt};
-                }
-                value = args[i + 1];
-                i += 2;
-            } else {
-                value = arg.substr(kMemoryPrefix.size());
-                i += 1;
-            }
+            continue;
+        }
 
+        match = parse_value_option(args, i, "--memory", "--memory=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
             const std::optional<std::uint64_t> parsed_memory = parse_memory_limit(value);
             if (!parsed_memory.has_value()) {
                 std::cerr << "catbox: недопустимый лимит памяти '" << value
@@ -325,28 +324,25 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                 return {ParseStatus::Error, std::nullopt};
             }
             config.memory_limit_bytes = parsed_memory;
-        } else if (arg == "--cpu" || starts_with(arg, kCpuPrefix)) {
-            std::string_view value;
-            if (arg == "--cpu") {
-                if (i + 1 >= args.size()) {
-                    std::cerr << "catbox: флаг --cpu требует аргумент\n";
-                    return {ParseStatus::Error, std::nullopt};
-                }
-                value = args[i + 1];
-                i += 2;
-            } else {
-                value = arg.substr(kCpuPrefix.size());
-                i += 1;
-            }
+            continue;
+        }
 
+        match = parse_value_option(args, i, "--cpu", "--cpu=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
             const std::optional<CpuLimit> parsed_cpu = parse_cpu_limit(value);
             if (!parsed_cpu.has_value()) {
                 std::cerr << "catbox: недопустимый лимит CPU '" << value
-                          << "' (ожидается число ядер >= 0.01, например: 0.5, 1, 2.5)\n";
+                          << "' (ожидается число ядер >= 0.01 с точностью до 0.00001, например: 0.5, 1, 2.5)\n";
                 return {ParseStatus::Error, std::nullopt};
             }
             config.cpu_limit = parsed_cpu;
-        } else if (arg == "--verbose") {
+            continue;
+        }
+
+        if (arg == "--verbose") {
             config.verbose = true;
             ++i;
         } else if (arg == "--new-session") {
