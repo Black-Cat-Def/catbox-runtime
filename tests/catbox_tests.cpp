@@ -149,6 +149,78 @@ void test_memory_limit_parsing() {
     CATBOX_EXPECT(!catbox::parse_memory_limit("18446744073709551616").has_value());
 }
 
+void test_cpu_limit_parsing() {
+    {
+        const std::optional<catbox::CpuLimit> res = catbox::parse_cpu_limit("0.01");
+        CATBOX_EXPECT(res.has_value());
+        if (res.has_value()) {
+            CATBOX_EXPECT(res->quota_us == std::uint64_t{1000});
+            CATBOX_EXPECT(res->period_us == std::uint64_t{100000});
+        }
+    }
+    {
+        const std::optional<catbox::CpuLimit> res = catbox::parse_cpu_limit("0.25");
+        CATBOX_EXPECT(res.has_value());
+        if (res.has_value()) {
+            CATBOX_EXPECT(res->quota_us == std::uint64_t{25000});
+            CATBOX_EXPECT(res->period_us == std::uint64_t{100000});
+        }
+    }
+    {
+        const std::optional<catbox::CpuLimit> res = catbox::parse_cpu_limit("0.5");
+        CATBOX_EXPECT(res.has_value());
+        if (res.has_value()) {
+            CATBOX_EXPECT(res->quota_us == std::uint64_t{50000});
+            CATBOX_EXPECT(res->period_us == std::uint64_t{100000});
+        }
+    }
+    {
+        const std::optional<catbox::CpuLimit> res = catbox::parse_cpu_limit("0.500000");
+        CATBOX_EXPECT(res.has_value());
+        if (res.has_value()) {
+            CATBOX_EXPECT(res->quota_us == std::uint64_t{50000});
+            CATBOX_EXPECT(res->period_us == std::uint64_t{100000});
+        }
+    }
+    {
+        const std::optional<catbox::CpuLimit> res = catbox::parse_cpu_limit("1");
+        CATBOX_EXPECT(res.has_value());
+        if (res.has_value()) {
+            CATBOX_EXPECT(res->quota_us == std::uint64_t{100000});
+            CATBOX_EXPECT(res->period_us == std::uint64_t{100000});
+        }
+    }
+    {
+        const std::optional<catbox::CpuLimit> res = catbox::parse_cpu_limit("1.0");
+        CATBOX_EXPECT(res.has_value());
+        if (res.has_value()) {
+            CATBOX_EXPECT(res->quota_us == std::uint64_t{100000});
+            CATBOX_EXPECT(res->period_us == std::uint64_t{100000});
+        }
+    }
+    {
+        const std::optional<catbox::CpuLimit> res = catbox::parse_cpu_limit("2.5");
+        CATBOX_EXPECT(res.has_value());
+        if (res.has_value()) {
+            CATBOX_EXPECT(res->quota_us == std::uint64_t{250000});
+            CATBOX_EXPECT(res->period_us == std::uint64_t{100000});
+        }
+    }
+
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("0").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("0.0").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("0.009").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("-0.5").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("+1").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit(".5").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("1.").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("1.2.3").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("0.123456").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("abc").has_value());
+    CATBOX_EXPECT(!catbox::parse_cpu_limit("9999999").has_value());
+}
+
 void test_cli_parsing_valid() {
     {
         const std::vector<std::string_view> args{
@@ -162,6 +234,7 @@ void test_cli_parsing_valid() {
             CATBOX_EXPECT(res.config->hostname == "catbox");
             CATBOX_EXPECT(res.config->container_id.empty());
             CATBOX_EXPECT(!res.config->memory_limit_bytes.has_value());
+            CATBOX_EXPECT(!res.config->cpu_limit.has_value());
             CATBOX_EXPECT(!res.config->verbose);
             CATBOX_EXPECT(!res.config->new_session);
             CATBOX_EXPECT(res.config->command.size() == 3);
@@ -174,7 +247,7 @@ void test_cli_parsing_valid() {
     {
         const std::vector<std::string_view> args{
             "catbox", "run", "--rootfs=/var/rootfs", "--hostname=box-1", "--id=cg_box.1",
-            "--memory=128MiB", "--verbose", "--new-session", "/bin/true"
+            "--memory=128MiB", "--cpu=0.5", "--verbose", "--new-session", "/bin/true"
         };
         const catbox::ParseResult res = catbox::parse_run_args(args);
         CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
@@ -184,6 +257,11 @@ void test_cli_parsing_valid() {
             CATBOX_EXPECT(res.config->hostname == "box-1");
             CATBOX_EXPECT(res.config->container_id == "cg_box.1");
             CATBOX_EXPECT(res.config->memory_limit_bytes == std::uint64_t{128} * 1024U * 1024U);
+            CATBOX_EXPECT(res.config->cpu_limit.has_value());
+            if (res.config->cpu_limit.has_value()) {
+                CATBOX_EXPECT(res.config->cpu_limit->quota_us == std::uint64_t{50000});
+                CATBOX_EXPECT(res->config->cpu_limit->period_us == std::uint64_t{100000});
+            }
             CATBOX_EXPECT(res.config->verbose);
             CATBOX_EXPECT(res.config->new_session);
             CATBOX_EXPECT(res.config->command.size() == 1);
@@ -194,7 +272,7 @@ void test_cli_parsing_valid() {
     {
         const std::vector<std::string_view> args{
             "catbox", "run", "--rootfs", "/tmp/rootfs", "--id", "my-cg", "--memory", "64M",
-            "--", "--verbose", "-c"
+            "--cpu", "1.5", "--", "--verbose", "-c"
         };
         const catbox::ParseResult res = catbox::parse_run_args(args);
         CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
@@ -202,6 +280,11 @@ void test_cli_parsing_valid() {
         if (res.config.has_value()) {
             CATBOX_EXPECT(res.config->container_id == "my-cg");
             CATBOX_EXPECT(res.config->memory_limit_bytes == std::uint64_t{64} * 1024U * 1024U);
+            CATBOX_EXPECT(res.config->cpu_limit.has_value());
+            if (res.config->cpu_limit.has_value()) {
+                CATBOX_EXPECT(res.config->cpu_limit->quota_us == std::uint64_t{150000});
+                CATBOX_EXPECT(res.config->cpu_limit->period_us == std::uint64_t{100000});
+            }
             CATBOX_EXPECT(!res.config->verbose);
             CATBOX_EXPECT(res.config->command.size() == 2);
             CATBOX_EXPECT(res.config->command[0] == "--verbose");
@@ -241,6 +324,12 @@ void test_cli_parsing_errors() {
         {"catbox", "run", "--rootfs", "/tmp/r", "--memory", "0", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--memory", "100", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--memory", "12X", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cpu"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cpu=", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cpu", "0", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cpu", "0.001", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cpu", "-1", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cpu", "abc", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--unknown-flag", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--"},
@@ -536,6 +625,98 @@ void test_cgroup_memory_limit() {
     }
 }
 
+void test_cgroup_cpu_limit() {
+    {
+        const std::filesystem::path tmp_root =
+            std::filesystem::temp_directory_path() /
+            ("catbox_cg_cpu_test_" + std::to_string(static_cast<long>(::getpid())));
+        std::filesystem::create_directories(tmp_root / "catbox");
+        TempDirGuard dir_guard(tmp_root);
+
+        {
+            std::ofstream out(tmp_root / "catbox" / "cgroup.controllers");
+            out << "cpu memory\n";
+        }
+        {
+            std::ofstream out(tmp_root / "catbox" / "cgroup.subtree_control");
+            out << "cpu memory\n";
+        }
+
+        const std::filesystem::path leaf_dir = tmp_root / "catbox" / "cpu-box";
+        {
+            catbox::CgroupManager cg("cpu-box", false, tmp_root, false);
+            const std::filesystem::path cpu_max = cg.path() / "cpu.max";
+            {
+                std::ofstream out(cpu_max);
+                out << "max 100000\n";
+            }
+
+            cg.set_cpu_limit(std::uint64_t{50000}, std::uint64_t{100000});
+
+            std::ifstream cpu_in(cpu_max);
+            const std::string cpu_text(
+                (std::istreambuf_iterator<char>(cpu_in)),
+                std::istreambuf_iterator<char>()
+            );
+            CATBOX_EXPECT(cpu_text.rfind("50000 100000\n", 0) == 0);
+
+            bool threw_small_quota = false;
+            try {
+                cg.set_cpu_limit(std::uint64_t{500}, std::uint64_t{100000});
+            } catch (const std::runtime_error&) {
+                threw_small_quota = true;
+            }
+            CATBOX_EXPECT(threw_small_quota);
+
+            bool threw_small_period = false;
+            try {
+                cg.set_cpu_limit(std::uint64_t{50000}, std::uint64_t{500});
+            } catch (const std::runtime_error&) {
+                threw_small_period = true;
+            }
+            CATBOX_EXPECT(threw_small_period);
+
+            bool threw_large_period = false;
+            try {
+                cg.set_cpu_limit(std::uint64_t{50000}, std::uint64_t{2000000});
+            } catch (const std::runtime_error&) {
+                threw_large_period = true;
+            }
+            CATBOX_EXPECT(threw_large_period);
+
+            std::error_code ec;
+            std::filesystem::remove(cpu_max, ec);
+        }
+        CATBOX_EXPECT(!std::filesystem::exists(leaf_dir));
+    }
+
+    {
+        const std::filesystem::path tmp_root =
+            std::filesystem::temp_directory_path() /
+            ("catbox_cg_nocpu_test_" + std::to_string(static_cast<long>(::getpid())));
+        std::filesystem::create_directories(tmp_root / "catbox");
+        TempDirGuard dir_guard(tmp_root);
+
+        {
+            std::ofstream out(tmp_root / "catbox" / "cgroup.controllers");
+            out << "memory\n";
+        }
+        {
+            std::ofstream out(tmp_root / "catbox" / "cgroup.subtree_control");
+            out << "memory\n";
+        }
+
+        catbox::CgroupManager cg("nocpu-box", false, tmp_root, false);
+        bool threw_missing_ctrl = false;
+        try {
+            cg.set_cpu_limit(std::uint64_t{50000}, std::uint64_t{100000});
+        } catch (const std::runtime_error&) {
+            threw_missing_ctrl = true;
+        }
+        CATBOX_EXPECT(threw_missing_ctrl);
+    }
+}
+
 void test_spawn_validation() {
     {
         catbox::ContainerConfig cfg;
@@ -579,6 +760,7 @@ int main() {
     test_hostname_validation();
     test_container_id_validation();
     test_memory_limit_parsing();
+    test_cpu_limit_parsing();
     test_cli_parsing_valid();
     test_cli_parsing_errors();
     test_sync_pipe();
@@ -586,6 +768,7 @@ int main() {
     test_cgroup_controller_parsing();
     test_cgroup_controller_delegation();
     test_cgroup_memory_limit();
+    test_cgroup_cpu_limit();
     test_spawn_validation();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";

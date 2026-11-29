@@ -25,6 +25,7 @@ void print_version();
 bool has_root_privileges();
 bool is_valid_hostname(std::string_view hostname);
 std::optional<std::uint64_t> parse_memory_limit(std::string_view text);
+std::optional<CpuLimit> parse_cpu_limit(std::string_view text);
 ParseResult parse_run_args(const std::vector<std::string_view>& args);
 
 }

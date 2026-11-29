@@ -66,6 +66,7 @@ void print_run_help() {
               << "  --id <ID>, --id=<ID>                   Идентификатор контейнера и группы cgroups v2 (по умолчанию: cg-<PID>)\n"
               << "  --hostname <NAME>, --hostname=<NAME>   Имя хоста в UTS-пространстве имён (по умолчанию: catbox)\n"
               << "  --memory <LIMIT>, --memory=<LIMIT>     Лимит оперативной памяти memory.max (например: 64M, 512MiB, 1G)\n"
+              << "  --cpu <CORES>, --cpu=<CORES>           Лимит процессорного времени cpu.max в ядрах (например: 0.5, 1, 2.5)\n"
               << "  --verbose                              Выводить диагностические сообщения рантайма в stderr\n"
               << "  --new-session                          Создать новую сессию терминала (setsid) перед execvp\n"
               << "  --help, -h                             Показать эту справку и выйти\n"
@@ -159,6 +160,68 @@ std::optional<std::uint64_t> parse_memory_limit(std::string_view text) {
     return total_bytes;
 }
 
+std::optional<CpuLimit> parse_cpu_limit(std::string_view text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+
+    constexpr std::uint64_t kDefaultPeriodUs = 100000U;
+    constexpr std::uint64_t kMaxCores = 1000000U;
+
+    std::size_t pos = 0;
+    std::uint64_t whole = 0;
+
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        const std::uint64_t digit = static_cast<std::uint64_t>(text[pos] - '0');
+        if (whole > (kMaxCores - digit) / 10U) {
+            return std::nullopt;
+        }
+        whole = whole * 10U + digit;
+        ++pos;
+    }
+
+    if (pos == 0) {
+        return std::nullopt;
+    }
+
+    std::uint64_t frac_us = 0;
+    if (pos < text.size()) {
+        if (text[pos] != '.') {
+            return std::nullopt;
+        }
+        ++pos;
+        if (pos >= text.size()) {
+            return std::nullopt;
+        }
+
+        std::uint64_t scale = kDefaultPeriodUs;
+        while (pos < text.size()) {
+            if (text[pos] < '0' || text[pos] > '9') {
+                return std::nullopt;
+            }
+            const std::uint64_t digit = static_cast<std::uint64_t>(text[pos] - '0');
+            if (scale >= 10U) {
+                scale /= 10U;
+                frac_us += digit * scale;
+            } else if (digit != 0) {
+                return std::nullopt;
+            }
+            ++pos;
+        }
+    }
+
+    if (whole == kMaxCores && frac_us > 0) {
+        return std::nullopt;
+    }
+
+    const std::uint64_t quota_us = whole * kDefaultPeriodUs + frac_us;
+    if (quota_us < 1000U) {
+        return std::nullopt;
+    }
+
+    return CpuLimit{quota_us, kDefaultPeriodUs};
+}
+
 ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     ContainerConfig config;
     std::size_t i = 2;
@@ -167,6 +230,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     constexpr std::string_view kHostnamePrefix = "--hostname=";
     constexpr std::string_view kIdPrefix = "--id=";
     constexpr std::string_view kMemoryPrefix = "--memory=";
+    constexpr std::string_view kCpuPrefix = "--cpu=";
 
     while (i < args.size()) {
         const std::string_view arg = args[i];
@@ -261,6 +325,27 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                 return {ParseStatus::Error, std::nullopt};
             }
             config.memory_limit_bytes = parsed_memory;
+        } else if (arg == "--cpu" || starts_with(arg, kCpuPrefix)) {
+            std::string_view value;
+            if (arg == "--cpu") {
+                if (i + 1 >= args.size()) {
+                    std::cerr << "catbox: флаг --cpu требует аргумент\n";
+                    return {ParseStatus::Error, std::nullopt};
+                }
+                value = args[i + 1];
+                i += 2;
+            } else {
+                value = arg.substr(kCpuPrefix.size());
+                i += 1;
+            }
+
+            const std::optional<CpuLimit> parsed_cpu = parse_cpu_limit(value);
+            if (!parsed_cpu.has_value()) {
+                std::cerr << "catbox: недопустимый лимит CPU '" << value
+                          << "' (ожидается число ядер >= 0.01, например: 0.5, 1, 2.5)\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            config.cpu_limit = parsed_cpu;
         } else if (arg == "--verbose") {
             config.verbose = true;
             ++i;

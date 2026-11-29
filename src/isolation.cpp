@@ -492,6 +492,12 @@ int spawn_container_process(const ContainerConfig& config) {
     if (resolved_config.memory_limit_bytes.has_value()) {
         cgroup->set_memory_limit(*resolved_config.memory_limit_bytes);
     }
+    if (resolved_config.cpu_limit.has_value()) {
+        cgroup->set_cpu_limit(
+            resolved_config.cpu_limit->quota_us,
+            resolved_config.cpu_limit->period_us
+        );
+    }
     cgroup->attach_process(child_pid);
 
     sync_pipe.close_read();

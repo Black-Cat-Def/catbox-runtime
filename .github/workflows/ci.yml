@@ -136,3 +136,21 @@ jobs:
           wait "${LIVE_PID}"
           test "${FOUND_MEM}" = "33554432"
           test ! -d /sys/fs/cgroup/catbox/ci-cg-mem-live
+
+          CPU_VERBOSE="$(sudo ./build/catbox run --verbose --id ci-cg-cpu --cpu 0.5 --rootfs .rootfs/busybox /bin/true 2>&1 >/dev/null)"
+          printf '%s\n' "${CPU_VERBOSE}" | grep -q 'cpu.max=50000 100000'
+          test ! -d /sys/fs/cgroup/catbox/ci-cg-cpu
+
+          sudo ./build/catbox run --id ci-cg-cpu-live --cpu 0.25 --rootfs .rootfs/busybox /bin/sleep 1 &
+          LIVE_CPU_PID=$!
+          FOUND_CPU=""
+          for _ in $(seq 1 20); do
+            if [ -r /sys/fs/cgroup/catbox/ci-cg-cpu-live/cpu.max ]; then
+              FOUND_CPU="$(cat /sys/fs/cgroup/catbox/ci-cg-cpu-live/cpu.max)"
+              break
+            fi
+            sleep 0.05
+          done
+          wait "${LIVE_CPU_PID}"
+          test "${FOUND_CPU}" = "25000 100000"
+          test ! -d /sys/fs/cgroup/catbox/ci-cg-cpu-live

@@ -382,6 +382,34 @@ void CgroupManager::set_memory_limit(std::uint64_t limit_bytes) const {
     }
 }
 
+void CgroupManager::set_cpu_limit(std::uint64_t quota_us, std::uint64_t period_us) const {
+    if (!active_) {
+        throw std::runtime_error("контрольная группа cgroup v2 не инициализирована");
+    }
+    if (quota_us < 1000U) {
+        throw std::runtime_error("квота CPU в cpu.max должна быть не меньше 1000 мкс");
+    }
+    if (period_us < 1000U || period_us > 1000000U) {
+        throw std::runtime_error("период CPU в cpu.max должен находиться в диапазоне 1000..1000000 мкс");
+    }
+
+    require_controller("cpu");
+
+    const std::filesystem::path cpu_max_path = cgroup_dir_ / "cpu.max";
+    const std::string payload = std::to_string(quota_us) + " " + std::to_string(period_us) + "\n";
+    int write_err = 0;
+    if (!write_cgroup_file(cpu_max_path, payload, write_err)) {
+        throw std::runtime_error(
+            "запись лимита в \"" + cpu_max_path.string() + "\": " + std::strerror(write_err)
+        );
+    }
+
+    if (verbose_) {
+        std::cerr << "catbox [info]: установлен лимит CPU cpu.max=" << quota_us << " " << period_us
+                  << " мкс (" << cpu_max_path.string() << ")\n";
+    }
+}
+
 bool CgroupManager::has_controller(std::string_view controller) const noexcept {
     return contains_controller(controllers_, controller);
 }
