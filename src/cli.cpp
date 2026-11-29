@@ -3,6 +3,7 @@
 #include <climits>
 #include <cstddef>
 #include <iostream>
+#include <limits>
 #include <unistd.h>
 #include <utility>
 
@@ -26,6 +27,25 @@ bool is_hostname_char(char ch) {
            ch == '.';
 }
 
+char ascii_tolower(char ch) {
+    if (ch >= 'A' && ch <= 'Z') {
+        return static_cast<char>(ch + ('a' - 'A'));
+    }
+    return ch;
+}
+
+bool equals_ignore_case(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t idx = 0; idx < a.size(); ++idx) {
+        if (ascii_tolower(a[idx]) != ascii_tolower(b[idx])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }
 
 void print_help() {
@@ -45,6 +65,7 @@ void print_run_help() {
               << "Опции:\n"
               << "  --id <ID>, --id=<ID>                   Идентификатор контейнера и группы cgroups v2 (по умолчанию: cg-<PID>)\n"
               << "  --hostname <NAME>, --hostname=<NAME>   Имя хоста в UTS-пространстве имён (по умолчанию: catbox)\n"
+              << "  --memory <LIMIT>, --memory=<LIMIT>     Лимит оперативной памяти memory.max (например: 64M, 512MiB, 1G)\n"
               << "  --verbose                              Выводить диагностические сообщения рантайма в stderr\n"
               << "  --new-session                          Создать новую сессию терминала (setsid) перед execvp\n"
               << "  --help, -h                             Показать эту справку и выйти\n"
@@ -83,6 +104,61 @@ bool is_valid_hostname(std::string_view hostname) {
     return true;
 }
 
+std::optional<std::uint64_t> parse_memory_limit(std::string_view text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+
+    std::size_t pos = 0;
+    std::uint64_t value = 0;
+    constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        const std::uint64_t digit = static_cast<std::uint64_t>(text[pos] - '0');
+        if (value > (kMaxU64 - digit) / 10U) {
+            return std::nullopt;
+        }
+        value = value * 10U + digit;
+        ++pos;
+    }
+
+    if (pos == 0) {
+        return std::nullopt;
+    }
+
+    const std::string_view suffix = text.substr(pos);
+    std::uint64_t multiplier = 1U;
+
+    if (suffix.empty() || equals_ignore_case(suffix, "b")) {
+        multiplier = 1U;
+    } else if (equals_ignore_case(suffix, "k") ||
+               equals_ignore_case(suffix, "kb") ||
+               equals_ignore_case(suffix, "kib")) {
+        multiplier = 1024U;
+    } else if (equals_ignore_case(suffix, "m") ||
+               equals_ignore_case(suffix, "mb") ||
+               equals_ignore_case(suffix, "mib")) {
+        multiplier = 1024U * 1024U;
+    } else if (equals_ignore_case(suffix, "g") ||
+               equals_ignore_case(suffix, "gb") ||
+               equals_ignore_case(suffix, "gib")) {
+        multiplier = 1024U * 1024U * 1024U;
+    } else {
+        return std::nullopt;
+    }
+
+    if (value == 0 || value > kMaxU64 / multiplier) {
+        return std::nullopt;
+    }
+
+    const std::uint64_t total_bytes = value * multiplier;
+    if (total_bytes < 4096U) {
+        return std::nullopt;
+    }
+
+    return total_bytes;
+}
+
 ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     ContainerConfig config;
     std::size_t i = 2;
@@ -90,6 +166,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     constexpr std::string_view kRootfsPrefix = "--rootfs=";
     constexpr std::string_view kHostnamePrefix = "--hostname=";
     constexpr std::string_view kIdPrefix = "--id=";
+    constexpr std::string_view kMemoryPrefix = "--memory=";
 
     while (i < args.size()) {
         const std::string_view arg = args[i];
@@ -163,6 +240,27 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                 return {ParseStatus::Error, std::nullopt};
             }
             config.container_id = std::string(value);
+        } else if (arg == "--memory" || starts_with(arg, kMemoryPrefix)) {
+            std::string_view value;
+            if (arg == "--memory") {
+                if (i + 1 >= args.size()) {
+                    std::cerr << "catbox: флаг --memory требует аргумент\n";
+                    return {ParseStatus::Error, std::nullopt};
+                }
+                value = args[i + 1];
+                i += 2;
+            } else {
+                value = arg.substr(kMemoryPrefix.size());
+                i += 1;
+            }
+
+            const std::optional<std::uint64_t> parsed_memory = parse_memory_limit(value);
+            if (!parsed_memory.has_value()) {
+                std::cerr << "catbox: недопустимый лимит памяти '" << value
+                          << "' (ожидается размер >= 4096 байт, например: 64M, 512MiB, 1G)\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            config.memory_limit_bytes = parsed_memory;
         } else if (arg == "--verbose") {
             config.verbose = true;
             ++i;

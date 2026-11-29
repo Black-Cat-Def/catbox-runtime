@@ -118,3 +118,21 @@ jobs:
           printf '%s\n' "${CG_VERBOSE}" | grep -q 'cpu'
           printf '%s\n' "${CG_VERBOSE}" | grep -q 'pids'
           test ! -d /sys/fs/cgroup/catbox/ci-cg-ctrl
+
+          MEM_VERBOSE="$(sudo ./build/catbox run --verbose --id ci-cg-mem --memory 64M --rootfs .rootfs/busybox /bin/true 2>&1 >/dev/null)"
+          printf '%s\n' "${MEM_VERBOSE}" | grep -q 'memory.max=67108864'
+          test ! -d /sys/fs/cgroup/catbox/ci-cg-mem
+
+          sudo ./build/catbox run --id ci-cg-mem-live --memory 32M --rootfs .rootfs/busybox /bin/sleep 1 &
+          LIVE_PID=$!
+          FOUND_MEM=""
+          for _ in $(seq 1 20); do
+            if [ -r /sys/fs/cgroup/catbox/ci-cg-mem-live/memory.max ]; then
+              FOUND_MEM="$(cat /sys/fs/cgroup/catbox/ci-cg-mem-live/memory.max)"
+              break
+            fi
+            sleep 0.05
+          done
+          wait "${LIVE_PID}"
+          test "${FOUND_MEM}" = "33554432"
+          test ! -d /sys/fs/cgroup/catbox/ci-cg-mem-live

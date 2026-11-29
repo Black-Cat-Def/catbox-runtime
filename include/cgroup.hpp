@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -33,6 +34,7 @@ public:
     CgroupManager& operator=(CgroupManager&& other) noexcept;
 
     void attach_process(pid_t pid) const;
+    void set_memory_limit(std::uint64_t limit_bytes) const;
     bool has_controller(std::string_view controller) const noexcept;
     void require_controller(std::string_view controller) const;
     const std::vector<std::string>& controllers() const noexcept;

@@ -357,6 +357,31 @@ void CgroupManager::attach_process(pid_t pid) const {
     }
 }
 
+void CgroupManager::set_memory_limit(std::uint64_t limit_bytes) const {
+    if (!active_) {
+        throw std::runtime_error("контрольная группа cgroup v2 не инициализирована");
+    }
+    if (limit_bytes < 4096U) {
+        throw std::runtime_error("лимит памяти memory.max должен быть не меньше 4096 байт");
+    }
+
+    require_controller("memory");
+
+    const std::filesystem::path memory_max_path = cgroup_dir_ / "memory.max";
+    const std::string payload = std::to_string(limit_bytes) + "\n";
+    int write_err = 0;
+    if (!write_cgroup_file(memory_max_path, payload, write_err)) {
+        throw std::runtime_error(
+            "запись лимита в \"" + memory_max_path.string() + "\": " + std::strerror(write_err)
+        );
+    }
+
+    if (verbose_) {
+        std::cerr << "catbox [info]: установлен лимит памяти memory.max=" << limit_bytes
+                  << " байт (" << memory_max_path.string() << ")\n";
+    }
+}
+
 bool CgroupManager::has_controller(std::string_view controller) const noexcept {
     return contains_controller(controllers_, controller);
 }
