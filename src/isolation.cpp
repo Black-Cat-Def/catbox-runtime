@@ -514,6 +514,9 @@ int spawn_container_process(const ContainerConfig& config) {
             resolved_config.cpu_limit->period_us
         );
     }
+    if (resolved_config.pids_limit.has_value()) {
+        cgroup->set_pids_limit(*resolved_config.pids_limit);
+    }
     cgroup->attach_process(child_pid);
 
     sync_pipe.close_read();

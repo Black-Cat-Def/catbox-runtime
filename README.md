@@ -31,7 +31,7 @@ sequenceDiagram
     
     Supervisor->>Cgroup: statfs(CGROUP2_SUPER_MAGIC) + делегирование (cgroup.subtree_control)
     Supervisor->>Cgroup: mkdir /sys/fs/cgroup/catbox/<id> + проверка cgroup.controllers
-    Supervisor->>Cgroup: Применение memory.max (--memory), cpu.max (--cpu) и запись PID в cgroup.procs
+    Supervisor->>Cgroup: Применение memory.max (--memory), cpu.max (--cpu), pids.max (--pids) и запись PID в cgroup.procs
     Supervisor->>Pipe: notify_proceed() (байт разблокировки)
     
     Container->>Container: setsid() (если --new-session или stdin не TTY)
@@ -105,13 +105,14 @@ catbox/
 4. **Синхронизация процессов (IPC `SyncPipe`):**
    - Гарантирует отсутствие гонки (race condition) между родителем и потомком на базе `pipe2(O_CLOEXEC)` с повтором системных вызовов при `EINTR` и детализацией ошибок `errno`.
 
-### Этап 2, шаги 1–4: Жизненный цикл cgroups v2, делегирование контроллеров и лимиты памяти/CPU (Готовы)
+### Этап 2: Контроль ресурсов и cgroups v2 (Готов)
 
 * **Проверка unified hierarchy:** проверка типа ФС в `/sys/fs/cgroup` через `statfs` (`CGROUP2_SUPER_MAGIC`) для явной диагностики отсутствия cgroups v2.
 * **Делегирование контроллеров (`cgroup.subtree_control`):** автоматическое включение доступных на хосте контроллеров (`memory`, `cpu`, `pids`) по иерархии сверху вниз (`/sys/fs/cgroup` → `/sys/fs/cgroup/catbox`) и чтение `cgroup.controllers` в группе контейнера (`has_controller` / `require_controller`).
 * **Изолированная контрольная группа (`CgroupManager`):** создание `/sys/fs/cgroup/catbox/<id>` (идентификатор задаётся флагом `--id` или формируется автоматически как `cg-<PID>`) без перезаписи уже активной группы (`EEXIST`).
-* **Ограничение оперативной памяти (`--memory` → `memory.max`):** разбор суффиксов (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, минимум `4096` байт), проверка наличия контроллера `memory` и запись лимита в `memory.max` до привязки PID.
-* **Ограничение процессорного времени (`--cpu` → `cpu.max`):** точный разбор числа ядер (минимум `0.01`, то есть квота от `1000` мкс на период `100000` мкс), проверка наличия контроллера `cpu` и запись `<quota_us> <period_us>` в `cpu.max` до привязки PID.
+* **Ограничение оперативной памяти (`--memory` → `memory.max`):** разбор суффиксов (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`), выравнивание вниз по размеру страницы ядра, проверка контроллера `memory` и запись в `memory.max`.
+* **Ограничение процессорного времени (`--cpu` → `cpu.max`):** точный разбор числа ядер (минимум `0.01`, шаг `0.00001`, период `100000` мкс), проверка контроллера `cpu` и запись `<quota_us> <period_us>` в `cpu.max`.
+* **Защита от fork-бомб (`--pids` → `pids.max`):** ограничение максимального числа процессов/потоков (`1..4194304`), проверка контроллера `pids` и запись лимита в `pids.max` до привязки PID.
 * **Безопасная привязка процесса:** запись хостового PID потомка в `cgroup.procs` выполняется до разблокировки `SyncPipe`, поэтому целевая команда с момента `execvp` уже работает в условиях применённых ограничений.
 * **RAII-очистка:** удаление `/sys/fs/cgroup/catbox/<id>` через `rmdir` выполняется автоматически после завершения и сбора (`waitpid`) дочернего процесса, включая аварийные ветки с исключениями.
 
@@ -164,8 +165,8 @@ sudo cmake --install build
 # Просмотр опций команды run (без прав root)
 catbox run --help
 
-# Запуск интерактивного шелла с собственным именем хоста, ID cgroup и лимитами памяти (64 МБ) и CPU (0.5 ядра)
-sudo catbox run --id mybox --memory 64M --cpu 0.5 --rootfs .rootfs/busybox --hostname mybox /bin/sh
+# Запуск интерактивного шелла с собственным именем хоста, ID cgroup и лимитами памяти (64 МБ), CPU (0.5 ядра) и процессов (64)
+sudo catbox run --id mybox --memory 64M --cpu 0.5 --pids 64 --rootfs .rootfs/busybox --hostname mybox /bin/sh
 
 # С диагностикой рантайма в stderr и разделителем '--' перед командой
 sudo catbox run --verbose --rootfs .rootfs/busybox --hostname=mybox -- /bin/sh -c "hostname && cat /proc/1/cgroup"
@@ -210,12 +211,12 @@ drwxr-xr-x    2 root     root          4096 sys
   - [x] Изоляция ФС (`pivot_root(".", ".")`, отмонтирование старого корня, `/proc`), очистка дескрипторов и переменных окружения (`clearenv`).
   - [x] Модульные тесты (`tests/catbox_tests.cpp`) и CI-пайплайн GitHub Actions.
 
-- [ ] **Этап 2: Контроль ресурсов и cgroups v2**
+- [x] **Этап 2: Контроль ресурсов и cgroups v2 — ВЫПОЛНЕН**
   - [x] Валидация unified hierarchy (`CGROUP2_SUPER_MAGIC`), создание `/sys/fs/cgroup/catbox/<id>`, запись PID в `cgroup.procs` до разблокировки `SyncPipe` и RAII-удаление контрольной группы.
   - [x] Делегирование контроллеров (`cgroup.subtree_control`: `memory`, `cpu`, `pids`) и проверка их доступности на хосте.
   - [x] Ограничение оперативной памяти (`memory.max`, флаг `--memory`).
   - [x] Ограничение процессорного времени (`cpu.max`, флаг `--cpu`).
-  - [ ] Ограничение числа процессов для защиты от fork-бомб (`pids.max`, флаг `--pids`).
+  - [x] Ограничение числа процессов для защиты от fork-бомб (`pids.max`, флаг `--pids`).
 
 - [ ] **Этап 3: Поддержка спецификации OCI (config.json) и безопасность**
   - [ ] Интеграция легковесного JSON-парсера (`nlohmann/json`).

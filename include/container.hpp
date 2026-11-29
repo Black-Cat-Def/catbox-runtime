@@ -18,6 +18,7 @@ struct ContainerConfig {
     std::string container_id;
     std::optional<std::uint64_t> memory_limit_bytes;
     std::optional<CpuLimit> cpu_limit;
+    std::optional<std::uint64_t> pids_limit;
     std::vector<std::string> command;
     bool verbose = false;
     bool new_session = false;

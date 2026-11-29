@@ -154,3 +154,27 @@ jobs:
           wait "${LIVE_CPU_PID}"
           test "${FOUND_CPU}" = "25000 100000"
           test ! -d /sys/fs/cgroup/catbox/ci-cg-cpu-live
+
+          PIDS_VERBOSE="$(sudo ./build/catbox run --verbose --id ci-cg-pids --pids 32 --rootfs .rootfs/busybox /bin/true 2>&1 >/dev/null)"
+          printf '%s\n' "${PIDS_VERBOSE}" | grep -q 'pids.max=32'
+          test ! -d /sys/fs/cgroup/catbox/ci-cg-pids
+
+          sudo ./build/catbox run --id ci-cg-pids-live --pids 16 --rootfs .rootfs/busybox /bin/sleep 2 &
+          LIVE_PIDS_PID=$!
+          FOUND_PIDS=""
+          for _ in $(seq 1 40); do
+            if [ -r /sys/fs/cgroup/catbox/ci-cg-pids-live/pids.max ]; then
+              FOUND_PIDS="$(cat /sys/fs/cgroup/catbox/ci-cg-pids-live/pids.max)"
+              break
+            fi
+            sleep 0.05
+          done
+          wait "${LIVE_PIDS_PID}"
+          test "${FOUND_PIDS}" = "16"
+          test ! -d /sys/fs/cgroup/catbox/ci-cg-pids-live
+
+          if sudo ./build/catbox run --id ci-cg-pids-fork --pids 1 --rootfs .rootfs/busybox /bin/sh -c 'set -e; /bin/true; /bin/true' 2>/dev/null; then
+            echo "Expected fork to fail under pids.max=1"
+            exit 1
+          fi
+          test ! -d /sys/fs/cgroup/catbox/ci-cg-pids-fork

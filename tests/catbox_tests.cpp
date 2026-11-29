@@ -221,6 +221,20 @@ void test_cpu_limit_parsing() {
     CATBOX_EXPECT(!catbox::parse_cpu_limit("9999999").has_value());
 }
 
+void test_pids_limit_parsing() {
+    CATBOX_EXPECT(catbox::parse_pids_limit("1") == std::uint64_t{1});
+    CATBOX_EXPECT(catbox::parse_pids_limit("64") == std::uint64_t{64});
+    CATBOX_EXPECT(catbox::parse_pids_limit("4194304") == std::uint64_t{4194304});
+
+    CATBOX_EXPECT(!catbox::parse_pids_limit("").has_value());
+    CATBOX_EXPECT(!catbox::parse_pids_limit("0").has_value());
+    CATBOX_EXPECT(!catbox::parse_pids_limit("-1").has_value());
+    CATBOX_EXPECT(!catbox::parse_pids_limit("+10").has_value());
+    CATBOX_EXPECT(!catbox::parse_pids_limit("10a").has_value());
+    CATBOX_EXPECT(!catbox::parse_pids_limit("4194305").has_value());
+    CATBOX_EXPECT(!catbox::parse_pids_limit("99999999999999999999").has_value());
+}
+
 void test_cli_parsing_valid() {
     {
         const std::vector<std::string_view> args{
@@ -235,6 +249,7 @@ void test_cli_parsing_valid() {
             CATBOX_EXPECT(res.config->container_id.empty());
             CATBOX_EXPECT(!res.config->memory_limit_bytes.has_value());
             CATBOX_EXPECT(!res.config->cpu_limit.has_value());
+            CATBOX_EXPECT(!res.config->pids_limit.has_value());
             CATBOX_EXPECT(!res.config->verbose);
             CATBOX_EXPECT(!res.config->new_session);
             CATBOX_EXPECT(res.config->command.size() == 3);
@@ -247,7 +262,7 @@ void test_cli_parsing_valid() {
     {
         const std::vector<std::string_view> args{
             "catbox", "run", "--rootfs=/var/rootfs", "--hostname=box-1", "--id=cg_box.1",
-            "--memory=128MiB", "--cpu=0.5", "--verbose", "--new-session", "/bin/true"
+            "--memory=128MiB", "--cpu=0.5", "--pids=64", "--verbose", "--new-session", "/bin/true"
         };
         const catbox::ParseResult res = catbox::parse_run_args(args);
         CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
@@ -262,6 +277,7 @@ void test_cli_parsing_valid() {
                 CATBOX_EXPECT(res.config->cpu_limit->quota_us == std::uint64_t{50000});
                 CATBOX_EXPECT(res.config->cpu_limit->period_us == std::uint64_t{100000});
             }
+            CATBOX_EXPECT(res.config->pids_limit == std::uint64_t{64});
             CATBOX_EXPECT(res.config->verbose);
             CATBOX_EXPECT(res.config->new_session);
             CATBOX_EXPECT(res.config->command.size() == 1);
@@ -272,7 +288,7 @@ void test_cli_parsing_valid() {
     {
         const std::vector<std::string_view> args{
             "catbox", "run", "--rootfs", "/tmp/rootfs", "--id", "my-cg", "--memory", "64M",
-            "--cpu", "1.5", "--", "--verbose", "-c"
+            "--cpu", "1.5", "--pids", "128", "--", "--verbose", "-c"
         };
         const catbox::ParseResult res = catbox::parse_run_args(args);
         CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
@@ -285,6 +301,7 @@ void test_cli_parsing_valid() {
                 CATBOX_EXPECT(res.config->cpu_limit->quota_us == std::uint64_t{150000});
                 CATBOX_EXPECT(res.config->cpu_limit->period_us == std::uint64_t{100000});
             }
+            CATBOX_EXPECT(res.config->pids_limit == std::uint64_t{128});
             CATBOX_EXPECT(!res.config->verbose);
             CATBOX_EXPECT(res.config->command.size() == 2);
             CATBOX_EXPECT(res.config->command[0] == "--verbose");
@@ -330,6 +347,11 @@ void test_cli_parsing_errors() {
         {"catbox", "run", "--rootfs", "/tmp/r", "--cpu", "0.001", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--cpu", "-1", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--cpu", "abc", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--pids"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--pids=", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--pids", "0", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--pids", "-5", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--pids", "abc", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--unknown-flag", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--"},
@@ -736,6 +758,89 @@ void test_cgroup_cpu_limit() {
     }
 }
 
+void test_cgroup_pids_limit() {
+    {
+        const std::filesystem::path tmp_root =
+            std::filesystem::temp_directory_path() /
+            ("catbox_cg_pids_test_" + std::to_string(static_cast<long>(::getpid())));
+        std::filesystem::create_directories(tmp_root / "catbox");
+        TempDirGuard dir_guard(tmp_root);
+
+        {
+            std::ofstream out(tmp_root / "catbox" / "cgroup.controllers");
+            out << "pids memory\n";
+        }
+        {
+            std::ofstream out(tmp_root / "catbox" / "cgroup.subtree_control");
+            out << "pids memory\n";
+        }
+
+        const std::filesystem::path leaf_dir = tmp_root / "catbox" / "pids-box";
+        {
+            catbox::CgroupManager cg("pids-box", false, tmp_root, false);
+            const std::filesystem::path pids_max = cg.path() / "pids.max";
+            {
+                std::ofstream out(pids_max);
+            }
+
+            cg.set_pids_limit(std::uint64_t{64});
+
+            std::ifstream pids_in(pids_max);
+            const std::string pids_text(
+                (std::istreambuf_iterator<char>(pids_in)),
+                std::istreambuf_iterator<char>()
+            );
+            CATBOX_EXPECT(pids_text == "64\n");
+
+            bool threw_zero = false;
+            try {
+                cg.set_pids_limit(std::uint64_t{0});
+            } catch (const std::runtime_error&) {
+                threw_zero = true;
+            }
+            CATBOX_EXPECT(threw_zero);
+
+            bool threw_too_large = false;
+            try {
+                cg.set_pids_limit(std::uint64_t{4194305});
+            } catch (const std::runtime_error&) {
+                threw_too_large = true;
+            }
+            CATBOX_EXPECT(threw_too_large);
+
+            std::error_code ec;
+            std::filesystem::remove(pids_max, ec);
+        }
+        CATBOX_EXPECT(!std::filesystem::exists(leaf_dir));
+    }
+
+    {
+        const std::filesystem::path tmp_root =
+            std::filesystem::temp_directory_path() /
+            ("catbox_cg_nopids_test_" + std::to_string(static_cast<long>(::getpid())));
+        std::filesystem::create_directories(tmp_root / "catbox");
+        TempDirGuard dir_guard(tmp_root);
+
+        {
+            std::ofstream out(tmp_root / "catbox" / "cgroup.controllers");
+            out << "memory\n";
+        }
+        {
+            std::ofstream out(tmp_root / "catbox" / "cgroup.subtree_control");
+            out << "memory\n";
+        }
+
+        catbox::CgroupManager cg("nopids-box", false, tmp_root, false);
+        bool threw_missing_ctrl = false;
+        try {
+            cg.set_pids_limit(std::uint64_t{64});
+        } catch (const std::runtime_error&) {
+            threw_missing_ctrl = true;
+        }
+        CATBOX_EXPECT(threw_missing_ctrl);
+    }
+}
+
 void test_spawn_validation() {
     {
         catbox::ContainerConfig cfg;
@@ -793,6 +898,7 @@ int main() {
     test_container_id_validation();
     test_memory_limit_parsing();
     test_cpu_limit_parsing();
+    test_pids_limit_parsing();
     test_cli_parsing_valid();
     test_cli_parsing_errors();
     test_sync_pipe();
@@ -801,6 +907,7 @@ int main() {
     test_cgroup_controller_delegation();
     test_cgroup_memory_limit();
     test_cgroup_cpu_limit();
+    test_cgroup_pids_limit();
     test_spawn_validation();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";

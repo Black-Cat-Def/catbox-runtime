@@ -434,6 +434,31 @@ void CgroupManager::set_cpu_limit(std::uint64_t quota_us, std::uint64_t period_u
     }
 }
 
+void CgroupManager::set_pids_limit(std::uint64_t max_pids) const {
+    if (!active_) {
+        throw std::runtime_error("контрольная группа cgroup v2 не инициализирована");
+    }
+    if (max_pids == 0 || max_pids > 4194304U) {
+        throw std::runtime_error("лимит процессов pids.max должен находиться в диапазоне 1..4194304");
+    }
+
+    require_controller("pids");
+
+    const std::filesystem::path pids_max_path = cgroup_dir_ / "pids.max";
+    const std::string payload = std::to_string(max_pids) + "\n";
+    int write_err = 0;
+    if (!write_cgroup_file(pids_max_path, payload, write_err)) {
+        throw std::runtime_error(
+            "запись лимита в \"" + pids_max_path.string() + "\": " + std::strerror(write_err)
+        );
+    }
+
+    if (verbose_) {
+        std::cerr << "catbox [info]: установлен лимит процессов pids.max=" << max_pids
+                  << " (" << pids_max_path.string() << ")\n";
+    }
+}
+
 bool CgroupManager::has_controller(std::string_view controller) const noexcept {
     return contains_controller(controllers_, controller);
 }

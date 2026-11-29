@@ -36,6 +36,7 @@ public:
     void attach_process(pid_t pid) const;
     void set_memory_limit(std::uint64_t limit_bytes) const;
     void set_cpu_limit(std::uint64_t quota_us, std::uint64_t period_us = 100000U) const;
+    void set_pids_limit(std::uint64_t max_pids) const;
     bool has_controller(std::string_view controller) const noexcept;
     void require_controller(std::string_view controller) const;
     const std::vector<std::string>& controllers() const noexcept;

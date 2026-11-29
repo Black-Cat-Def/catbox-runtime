@@ -98,6 +98,7 @@ void print_run_help() {
               << "  --hostname <NAME>, --hostname=<NAME>   Имя хоста в UTS-пространстве имён (по умолчанию: catbox)\n"
               << "  --memory <LIMIT>, --memory=<LIMIT>     Лимит оперативной памяти memory.max (например: 64M, 512MiB, 1G)\n"
               << "  --cpu <CORES>, --cpu=<CORES>           Лимит процессорного времени cpu.max в ядрах (например: 0.5, 1, 2.5)\n"
+              << "  --pids <COUNT>, --pids=<COUNT>         Максимальное число процессов/потоков pids.max (1..4194304)\n"
               << "  --verbose                              Выводить диагностические сообщения рантайма в stderr\n"
               << "  --new-session                          Создать новую сессию терминала (setsid) перед execvp\n"
               << "  --help, -h                             Показать эту справку и выйти\n"
@@ -253,6 +254,32 @@ std::optional<CpuLimit> parse_cpu_limit(std::string_view text) {
     return CpuLimit{quota_us, kDefaultPeriodUs};
 }
 
+std::optional<std::uint64_t> parse_pids_limit(std::string_view text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+
+    constexpr std::uint64_t kMaxPids = 4194304U;
+    std::uint64_t value = 0;
+
+    for (char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return std::nullopt;
+        }
+        const std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+        if (value > (kMaxPids - digit) / 10U) {
+            return std::nullopt;
+        }
+        value = value * 10U + digit;
+    }
+
+    if (value == 0 || value > kMaxPids) {
+        return std::nullopt;
+    }
+
+    return value;
+}
+
 ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     ContainerConfig config;
     std::size_t i = 2;
@@ -339,6 +366,21 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                 return {ParseStatus::Error, std::nullopt};
             }
             config.cpu_limit = parsed_cpu;
+            continue;
+        }
+
+        match = parse_value_option(args, i, "--pids", "--pids=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            const std::optional<std::uint64_t> parsed_pids = parse_pids_limit(value);
+            if (!parsed_pids.has_value()) {
+                std::cerr << "catbox: недопустимый лимит процессов '" << value
+                          << "' (ожидается целое число в диапазоне 1..4194304)\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            config.pids_limit = parsed_pids;
             continue;
         }
 
