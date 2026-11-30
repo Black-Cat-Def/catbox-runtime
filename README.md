@@ -66,12 +66,14 @@ catbox/
 │   ├── cli.hpp                # Типы результата парсинга и интерфейс CLI
 │   ├── container.hpp          # Структура конфигурации ContainerConfig
 │   ├── isolation.hpp          # Интерфейс изоляции и порождения процессов
+│   ├── oci.hpp                # Структуры модели OCI Runtime Spec и сериализация config.json
 │   └── sync.hpp               # RAII-обертка над IPC-каналом синхронизации (pipe2)
 ├── src/
 │   ├── cgroup.cpp             # Работа с cgroupfs v2 (statfs, mkdir, cgroup.procs, rmdir)
 │   ├── cli.cpp                # Разбор флагов CLI и валидация имени хоста / ID
 │   ├── isolation.cpp          # RAII-супервайзер, clone, pivot_root, очистка FD/env, execvp
 │   ├── main.cpp               # Точка входа в утилиту
+│   ├── oci.cpp                # Шаблон по умолчанию, парсинг и валидация OCI config.json
 │   └── sync.cpp               # Реализация SyncPipe с обработкой EINTR и errno
 ├── tests/
 │   └── catbox_tests.cpp       # Модульные тесты (CLI, ID/hostname, SyncPipe, CgroupManager, rootfs)
@@ -116,6 +118,10 @@ catbox/
 * **Безопасная привязка процесса:** запись хостового PID потомка в `cgroup.procs` выполняется до разблокировки `SyncPipe`, поэтому целевая команда с момента `execvp` уже работает в условиях применённых ограничений.
 * **RAII-очистка:** удаление `/sys/fs/cgroup/catbox/<id>` через `rmdir` выполняется автоматически после завершения и сбора (`waitpid`) дочернего процесса, включая аварийные ветки с исключениями.
 
+### Этап 3: Поддержка спецификации OCI и безопасность (В разработке)
+
+* **Интеграция `nlohmann/json` и модель OCI Runtime Spec (`oci.hpp` / `oci.cpp`):** поиск системного пакета `nlohmann-json3-dev` с автоматическим fallback на `FetchContent` (`v3.11.3`, SHA-256), структуры `OciSpec`, генерация конфигурации по умолчанию (`default_oci_spec`), сериализация и строгий разбор/валидация `config.json` (`ociVersion`, `hostname`, `root`, `process`, `mounts`, `linux.namespaces`, `linux.resources`).
+
 ---
 
 ## Системные требования
@@ -133,7 +139,7 @@ catbox/
 ### 1. Подготовка окружения (в Linux / WSL2 Ubuntu)
 
 ```bash
-sudo apt update && sudo apt install -y build-essential cmake curl pkg-config libcap-dev
+sudo apt update && sudo apt install -y build-essential cmake curl pkg-config libcap-dev nlohmann-json3-dev
 ```
 
 ### 2. Подготовка минимального rootfs (BusyBox)
@@ -219,7 +225,7 @@ drwxr-xr-x    2 root     root          4096 sys
   - [x] Ограничение числа процессов для защиты от fork-бомб (`pids.max`, флаг `--pids`).
 
 - [ ] **Этап 3: Поддержка спецификации OCI (config.json) и безопасность**
-  - [ ] Интеграция легковесного JSON-парсера (`nlohmann/json`).
+  - [x] Интеграция легковесного JSON-парсера (`nlohmann/json`).
   - [ ] Команда `catbox spec` для генерации стандартного шаблона спецификации `config.json`.
   - [ ] Поддержка запуска из OCI Bundle (`catbox run --bundle <PATH>`).
   - [ ] Сброс опасных POSIX capabilities (`libcap`).

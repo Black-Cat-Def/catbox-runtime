@@ -20,6 +20,7 @@ endif()
 add_library(catbox_core STATIC
     src/cli.cpp
     src/cgroup.cpp
+    src/oci.cpp
     src/sync.cpp
     src/isolation.cpp
 )
@@ -29,6 +30,41 @@ target_include_directories(catbox_core PUBLIC
 )
 target_compile_definitions(catbox_core PUBLIC _GNU_SOURCE)
 target_compile_options(catbox_core PRIVATE ${CATBOX_WARNING_FLAGS})
+
+option(CATBOX_FETCH_NLOHMANN_JSON "Fetch nlohmann/json via FetchContent if not found locally" ON)
+
+find_package(nlohmann_json 3.2.0 QUIET CONFIG)
+if (nlohmann_json_FOUND)
+    message(STATUS "nlohmann_json found via CMake config")
+else()
+    find_path(NLOHMANN_JSON_INCLUDE_DIR nlohmann/json.hpp)
+    if (NLOHMANN_JSON_INCLUDE_DIR)
+        add_library(nlohmann_json::nlohmann_json INTERFACE IMPORTED)
+        set_target_properties(nlohmann_json::nlohmann_json PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${NLOHMANN_JSON_INCLUDE_DIR}"
+        )
+        message(STATUS "nlohmann_json header found in ${NLOHMANN_JSON_INCLUDE_DIR}")
+    elseif (CATBOX_FETCH_NLOHMANN_JSON)
+        include(FetchContent)
+        if (POLICY CMP0135)
+            cmake_policy(SET CMP0135 NEW)
+        endif()
+        set(JSON_BuildTests OFF CACHE INTERNAL "")
+        set(JSON_Install OFF CACHE INTERNAL "")
+        set(JSON_SystemInclude ON CACHE INTERNAL "")
+        FetchContent_Declare(
+            nlohmann_json
+            URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+            URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+        )
+        FetchContent_MakeAvailable(nlohmann_json)
+        message(STATUS "nlohmann_json v3.11.3 fetched via FetchContent")
+    else()
+        message(FATAL_ERROR "nlohmann/json not found (install nlohmann-json3-dev or enable CATBOX_FETCH_NLOHMANN_JSON)")
+    endif()
+endif()
+
+target_link_libraries(catbox_core PUBLIC nlohmann_json::nlohmann_json)
 
 find_package(PkgConfig QUIET)
 if (PKG_CONFIG_FOUND)
