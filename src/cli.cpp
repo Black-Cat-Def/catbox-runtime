@@ -25,17 +25,18 @@ bool starts_with(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
 }
 
-OptionMatch parse_value_option(
+OptionMatch parse_short_or_long_option(
     const std::vector<std::string_view>& args,
     std::size_t& index,
     std::string_view flag,
     std::string_view prefix,
+    std::string_view short_flag,
     std::string_view& value_out
 ) {
     const std::string_view arg = args[index];
-    if (arg == flag) {
+    if (arg == flag || (!short_flag.empty() && arg == short_flag)) {
         if (index + 1 >= args.size()) {
-            std::cerr << "catbox: флаг " << flag << " требует аргумент\n";
+            std::cerr << "catbox: флаг " << arg << " требует аргумент\n";
             return OptionMatch::MissingValue;
         }
         value_out = args[index + 1];
@@ -48,6 +49,16 @@ OptionMatch parse_value_option(
         return OptionMatch::Matched;
     }
     return OptionMatch::NoMatch;
+}
+
+OptionMatch parse_value_option(
+    const std::vector<std::string_view>& args,
+    std::size_t& index,
+    std::string_view flag,
+    std::string_view prefix,
+    std::string_view& value_out
+) {
+    return parse_short_or_long_option(args, index, flag, prefix, std::string_view{}, value_out);
 }
 
 bool is_hostname_char(char ch) {
@@ -84,6 +95,8 @@ void print_help() {
               << "Использование:\n"
               << "  catbox run [OPTIONS] --rootfs <PATH> [--] <COMMAND> [ARGS...]   Запуск процесса в изолированном контейнере\n"
               << "  catbox run --help, -h                                            Справка по подкоманде run\n"
+              << "  catbox spec [OPTIONS]                                            Сгенерировать стандартный шаблон OCI config.json\n"
+              << "  catbox spec --help, -h                                           Справка по подкоманде spec\n"
               << "  catbox --help, -h                                                Показать общую справку\n"
               << "  catbox --version, -v                                             Показать версию\n";
 }
@@ -103,6 +116,18 @@ void print_run_help() {
               << "  --new-session                          Создать новую сессию терминала (setsid) перед execvp\n"
               << "  --help, -h                             Показать эту справку и выйти\n"
               << "  --                                     Конец опций рантайма (далее передаётся команда контейнера)\n";
+}
+
+void print_spec_help() {
+    std::cout << "Использование:\n"
+              << "  catbox spec [OPTIONS]\n\n"
+              << "Опции:\n"
+              << "  --bundle <PATH>, --bundle=<PATH>, -b <PATH>   Каталог OCI bundle (сохраняет <PATH>/config.json)\n"
+              << "  --output <FILE>, --output=<FILE>, -o <FILE>   Путь к выходному файлу (по умолчанию: config.json, несовместим с --bundle)\n"
+              << "  --rootfs <PATH>, --rootfs=<PATH>              Путь root.path в шаблоне (по умолчанию: rootfs)\n"
+              << "  --hostname <NAME>, --hostname=<NAME>          Имя хоста в шаблоне (по умолчанию: catbox)\n"
+              << "  --force, -f                                   Перезаписать существующий файл\n"
+              << "  --help, -h                                    Показать эту справку и выйти\n";
 }
 
 void print_version() {
@@ -414,6 +439,104 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     }
 
     return {ParseStatus::Ok, std::move(config)};
+}
+
+SpecParseResult parse_spec_args(const std::vector<std::string_view>& args) {
+    SpecOptions options;
+    bool has_bundle = false;
+    bool has_output = false;
+    std::string_view bundle_path;
+    std::string_view output_path;
+    std::size_t i = 2;
+
+    while (i < args.size()) {
+        const std::string_view arg = args[i];
+
+        if (arg == "--help" || arg == "-h") {
+            return {ParseStatus::HelpRequested, std::nullopt};
+        }
+
+        std::string_view value;
+        OptionMatch match = parse_short_or_long_option(args, i, "--bundle", "--bundle=", "-b", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            if (value.empty()) {
+                std::cerr << "catbox: путь --bundle не может быть пустым\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            has_bundle = true;
+            bundle_path = value;
+            continue;
+        }
+
+        match = parse_short_or_long_option(args, i, "--output", "--output=", "-o", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            if (value.empty()) {
+                std::cerr << "catbox: путь --output не может быть пустым\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            has_output = true;
+            output_path = value;
+            continue;
+        }
+
+        match = parse_value_option(args, i, "--rootfs", "--rootfs=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            if (value.empty()) {
+                std::cerr << "catbox: путь --rootfs не может быть пустым\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            options.rootfs_path = std::string(value);
+            continue;
+        }
+
+        match = parse_value_option(args, i, "--hostname", "--hostname=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            if (!is_valid_hostname(value)) {
+                std::cerr << "catbox: недопустимое имя хоста '" << value
+                          << "' (ожидается 1.." << HOST_NAME_MAX
+                          << " символов [a-zA-Z0-9.-], без крайних '-' и '.' и без '..')\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            options.hostname = std::string(value);
+            continue;
+        }
+
+        if (arg == "--force" || arg == "-f") {
+            options.force = true;
+            ++i;
+        } else if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "catbox: неизвестный флаг '" << arg << "'\n";
+            return {ParseStatus::Error, std::nullopt};
+        } else {
+            std::cerr << "catbox: подкоманда spec не принимает позиционные аргументы: '" << arg << "'\n";
+            return {ParseStatus::Error, std::nullopt};
+        }
+    }
+
+    if (has_bundle && has_output) {
+        std::cerr << "catbox: флаги --bundle и --output нельзя использовать одновременно\n";
+        return {ParseStatus::Error, std::nullopt};
+    }
+
+    if (has_bundle) {
+        options.output_path = std::filesystem::path(bundle_path) / "config.json";
+    } else if (has_output) {
+        options.output_path = std::filesystem::path(output_path);
+    }
+
+    return {ParseStatus::Ok, std::move(options)};
 }
 
 }

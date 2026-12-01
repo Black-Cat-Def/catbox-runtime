@@ -744,6 +744,21 @@ void save_oci_spec_file(const std::filesystem::path& file_path, const OciSpec& s
         throw std::runtime_error("catbox: путь для сохранения OCI-спецификации не может быть пустым");
     }
 
+    const std::filesystem::path parent_dir = file_path.parent_path();
+    if (!parent_dir.empty()) {
+        std::error_code parent_ec;
+        if (!std::filesystem::exists(parent_dir, parent_ec) || parent_ec) {
+            throw std::runtime_error(
+                "catbox: каталог '" + parent_dir.string() + "' не существует"
+            );
+        }
+        if (!std::filesystem::is_directory(parent_dir, parent_ec) || parent_ec) {
+            throw std::runtime_error(
+                "catbox: путь '" + parent_dir.string() + "' не является каталогом"
+            );
+        }
+    }
+
     std::error_code ec;
     const bool exists = std::filesystem::exists(file_path, ec);
     if (ec) {

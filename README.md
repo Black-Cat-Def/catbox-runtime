@@ -121,6 +121,7 @@ catbox/
 ### Этап 3: Поддержка спецификации OCI и безопасность (В разработке)
 
 * **Интеграция `nlohmann/json` и модель OCI Runtime Spec (`oci.hpp` / `oci.cpp`):** поиск системного пакета `nlohmann-json3-dev` с автоматическим fallback на `FetchContent` (`v3.11.3`, SHA-256), структуры `OciSpec`, генерация конфигурации по умолчанию (`default_oci_spec`), сериализация и строгий разбор/валидация `config.json` (`ociVersion`, `hostname`, `root`, `process`, `mounts`, `linux.namespaces`, `linux.resources`).
+* **Генерация шаблона спецификации (`catbox spec`):** создание стандартного `config.json` без прав `root` с поддержкой флагов `--bundle`/`-b`, `--output`/`-o`, `--rootfs`, `--hostname`, `--force`/`-f` и `--help`/`-h`, а также проверкой существования целевого файла и родительского каталога.
 
 ---
 
@@ -168,7 +169,12 @@ sudo cmake --install build
 ### 4. Запуск изолированного контейнера
 
 ```bash
-# Просмотр опций команды run (без прав root)
+# Генерация стандартной спецификации OCI config.json (без прав root)
+catbox spec --rootfs .rootfs/busybox --hostname mybox
+catbox spec --bundle ./my-bundle --rootfs .rootfs/busybox --hostname mybox --force
+
+# Просмотр опций команд spec и run (без прав root)
+catbox spec --help
 catbox run --help
 
 # Запуск интерактивного шелла с собственным именем хоста, ID cgroup и лимитами памяти (64 МБ), CPU (0.5 ядра) и процессов (64)
@@ -226,6 +232,7 @@ drwxr-xr-x    2 root     root          4096 sys
 
 - [ ] **Этап 3: Поддержка спецификации OCI (config.json) и безопасность**
   - [x] Интеграция легковесного JSON-парсера (`nlohmann/json`).
+  - [x] Команда `catbox spec` для генерации стандартного шаблона спецификации `config.json`.
   - [ ] Команда `catbox spec` для генерации стандартного шаблона спецификации `config.json`.
   - [ ] Поддержка запуска из OCI Bundle (`catbox run --bundle <PATH>`).
   - [ ] Сброс опасных POSIX capabilities (`libcap`).

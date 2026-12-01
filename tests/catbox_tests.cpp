@@ -1193,6 +1193,156 @@ void test_oci_spec_file_io() {
         threw_dir = true;
     }
     CATBOX_EXPECT(threw_dir);
+
+    bool threw_missing_parent = false;
+    try {
+        catbox::save_oci_spec_file(tmp_dir / "nonexistent" / "config.json", initial, false);
+    } catch (const std::runtime_error&) {
+        threw_missing_parent = true;
+    }
+    CATBOX_EXPECT(threw_missing_parent);
+
+    bool threw_file_parent = false;
+    try {
+        catbox::save_oci_spec_file(config_path / "nested.json", initial, false);
+    } catch (const std::runtime_error&) {
+        threw_file_parent = true;
+    }
+    CATBOX_EXPECT(threw_file_parent);
+}
+
+void test_spec_cli_parsing_valid() {
+    {
+        const std::vector<std::string_view> args{"catbox", "spec"};
+        const catbox::SpecParseResult res = catbox::parse_spec_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.options.has_value());
+        if (res.options.has_value()) {
+            CATBOX_EXPECT(res.options->output_path == std::filesystem::path("config.json"));
+            CATBOX_EXPECT(res.options->rootfs_path == "rootfs");
+            CATBOX_EXPECT(res.options->hostname == "catbox");
+            CATBOX_EXPECT(!res.options->force);
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "spec", "--bundle", "/tmp/b1", "--rootfs", "/srv/root",
+            "--hostname", "app-01", "--force"
+        };
+        const catbox::SpecParseResult res = catbox::parse_spec_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.options.has_value());
+        if (res.options.has_value()) {
+            CATBOX_EXPECT(res.options->output_path == (std::filesystem::path("/tmp/b1") / "config.json"));
+            CATBOX_EXPECT(res.options->rootfs_path == "/srv/root");
+            CATBOX_EXPECT(res.options->hostname == "app-01");
+            CATBOX_EXPECT(res.options->force);
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "spec", "-b", "/tmp/b2", "-f"};
+        const catbox::SpecParseResult res = catbox::parse_spec_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.options.has_value());
+        if (res.options.has_value()) {
+            CATBOX_EXPECT(res.options->output_path == (std::filesystem::path("/tmp/b2") / "config.json"));
+            CATBOX_EXPECT(res.options->force);
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "spec", "--bundle=/tmp/b3", "--rootfs=/r3", "--hostname=box3"
+        };
+        const catbox::SpecParseResult res = catbox::parse_spec_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.options.has_value());
+        if (res.options.has_value()) {
+            CATBOX_EXPECT(res.options->output_path == (std::filesystem::path("/tmp/b3") / "config.json"));
+            CATBOX_EXPECT(res.options->rootfs_path == "/r3");
+            CATBOX_EXPECT(res.options->hostname == "box3");
+            CATBOX_EXPECT(!res.options->force);
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "spec", "--output", "/tmp/custom.json"};
+        const catbox::SpecParseResult res = catbox::parse_spec_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.options.has_value());
+        if (res.options.has_value()) {
+            CATBOX_EXPECT(res.options->output_path == std::filesystem::path("/tmp/custom.json"));
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "spec", "-o", "/tmp/custom2.json"};
+        const catbox::SpecParseResult res = catbox::parse_spec_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.options.has_value());
+        if (res.options.has_value()) {
+            CATBOX_EXPECT(res.options->output_path == std::filesystem::path("/tmp/custom2.json"));
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "spec", "--output=/tmp/custom3.json"};
+        const catbox::SpecParseResult res = catbox::parse_spec_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.options.has_value());
+        if (res.options.has_value()) {
+            CATBOX_EXPECT(res.options->output_path == std::filesystem::path("/tmp/custom3.json"));
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "spec", "--help"};
+        const catbox::SpecParseResult res = catbox::parse_spec_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::HelpRequested);
+        CATBOX_EXPECT(!res.options.has_value());
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "spec", "--bundle", "/tmp/b", "-h"};
+        const catbox::SpecParseResult res = catbox::parse_spec_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::HelpRequested);
+        CATBOX_EXPECT(!res.options.has_value());
+    }
+}
+
+void test_spec_cli_parsing_errors() {
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"catbox", "spec", "--bundle"},
+        {"catbox", "spec", "-b"},
+        {"catbox", "spec", "--output"},
+        {"catbox", "spec", "-o"},
+        {"catbox", "spec", "--rootfs"},
+        {"catbox", "spec", "--hostname"},
+        {"catbox", "spec", "--bundle="},
+        {"catbox", "spec", "--bundle", ""},
+        {"catbox", "spec", "--output="},
+        {"catbox", "spec", "--output", ""},
+        {"catbox", "spec", "--rootfs="},
+        {"catbox", "spec", "--hostname="},
+        {"catbox", "spec", "--hostname=-bad"},
+        {"catbox", "spec", "--hostname=a..b"},
+        {"catbox", "spec", "--bundle", "/tmp/b", "--output", "/tmp/c.json"},
+        {"catbox", "spec", "-b", "/tmp/b", "-o", "/tmp/c.json"},
+        {"catbox", "spec", "--unknown"},
+        {"catbox", "spec", "-x"},
+        {"catbox", "spec", "--"},
+        {"catbox", "spec", "extra"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        CerrCapture capture;
+        const catbox::SpecParseResult res = catbox::parse_spec_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Error);
+        CATBOX_EXPECT(!res.options.has_value());
+        CATBOX_EXPECT(!capture.str().empty());
+    }
 }
 
 }
@@ -1217,6 +1367,8 @@ int main() {
     test_oci_spec_parsing_custom();
     test_oci_spec_parsing_errors();
     test_oci_spec_file_io();
+    test_spec_cli_parsing_valid();
+    test_spec_cli_parsing_errors();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

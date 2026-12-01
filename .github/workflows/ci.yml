@@ -75,6 +75,21 @@ jobs:
           ./build/catbox --help >/dev/null
           ./build/catbox --version >/dev/null
           ./build/catbox run --help >/dev/null
+          ./build/catbox spec --help >/dev/null
+          SPEC_DIR="$(mktemp -d)"
+          ./build/catbox spec --bundle "${SPEC_DIR}" --rootfs .rootfs/busybox --hostname ci-spec-box >/dev/null
+          test -f "${SPEC_DIR}/config.json"
+          grep -q '"ociVersion": "1.0.2"' "${SPEC_DIR}/config.json"
+          grep -q '"hostname": "ci-spec-box"' "${SPEC_DIR}/config.json"
+          grep -q '"path": ".rootfs/busybox"' "${SPEC_DIR}/config.json"
+          if ./build/catbox spec --bundle "${SPEC_DIR}" 2>/dev/null; then
+            echo "Expected catbox spec without --force to fail on existing config.json"
+            rm -rf "${SPEC_DIR}"
+            exit 1
+          fi
+          ./build/catbox spec --bundle "${SPEC_DIR}" --force --hostname ci-spec-box-2 >/dev/null
+          grep -q '"hostname": "ci-spec-box-2"' "${SPEC_DIR}/config.json"
+          rm -rf "${SPEC_DIR}"
           if ./build/catbox run --rootfs /tmp /bin/true 2>/dev/null; then
             echo "Expected non-root catbox run to fail"
             exit 1

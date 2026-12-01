@@ -1,9 +1,24 @@
 #include "cli.hpp"
 #include "isolation.hpp"
+#include "oci.hpp"
 #include <exception>
 #include <iostream>
 #include <string_view>
 #include <vector>
+
+namespace {
+
+void print_prefixed_error(const std::exception& err) {
+    const std::string_view msg = err.what();
+    constexpr std::string_view kPrefix = "catbox:";
+    if (msg.size() >= kPrefix.size() && msg.substr(0, kPrefix.size()) == kPrefix) {
+        std::cerr << msg << "\n";
+    } else {
+        std::cerr << "catbox: " << msg << "\n";
+    }
+}
+
+}
 
 int main(int argc, char* argv[]) {
     std::vector<std::string_view> args;
@@ -40,7 +55,35 @@ int main(int argc, char* argv[]) {
         try {
             return catbox::spawn_container_process(*parse_result.config);
         } catch (const std::exception& e) {
-            std::cerr << "catbox: " << e.what() << "\n";
+            print_prefixed_error(e);
+            return 1;
+        }
+    }
+
+    if (args[1] == "spec") {
+        const catbox::SpecParseResult parse_result = catbox::parse_spec_args(args);
+        if (parse_result.status == catbox::ParseStatus::HelpRequested) {
+            catbox::print_spec_help();
+            return 0;
+        }
+        if (parse_result.status != catbox::ParseStatus::Ok || !parse_result.options.has_value()) {
+            return 1;
+        }
+
+        try {
+            catbox::OciSpec spec = catbox::default_oci_spec();
+            spec.root.path = parse_result.options->rootfs_path;
+            spec.hostname = parse_result.options->hostname;
+            catbox::save_oci_spec_file(
+                parse_result.options->output_path,
+                spec,
+                parse_result.options->force
+            );
+            std::cout << "Создан шаблон OCI-спецификации: "
+                      << parse_result.options->output_path.string() << "\n";
+            return 0;
+        } catch (const std::exception& e) {
+            print_prefixed_error(e);
             return 1;
         }
     }
