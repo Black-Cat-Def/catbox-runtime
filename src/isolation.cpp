@@ -253,7 +253,7 @@ void setup_uts_namespace(const std::string& hostname) {
     }
 }
 
-void setup_mount_namespace(const std::string& rootfs_path_str) {
+void setup_mount_namespace(const std::string& rootfs_path_str, bool readonly_rootfs) {
     if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) < 0) {
         throw std::runtime_error(
             "mount(\"/\", MS_REC | MS_PRIVATE): " + std::string(std::strerror(errno))
@@ -301,6 +301,15 @@ void setup_mount_namespace(const std::string& rootfs_path_str) {
             "mount(\"proc\", \"/proc\", \"proc\", MS_NOSUID | MS_NODEV | MS_NOEXEC): " +
             std::string(std::strerror(errno))
         );
+    }
+
+    if (readonly_rootfs) {
+        if (::mount(nullptr, "/", nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr) < 0) {
+            throw std::runtime_error(
+                "mount(\"/\", MS_BIND | MS_REMOUNT | MS_RDONLY): " +
+                std::string(std::strerror(errno))
+            );
+        }
     }
 }
 
@@ -360,7 +369,27 @@ void close_extra_fds() {
     }
 }
 
-void sanitize_environment() {
+void sanitize_environment(const std::vector<std::string>& custom_env) {
+    if (!custom_env.empty()) {
+        if (::clearenv() != 0) {
+            throw std::runtime_error("clearenv() вернул ошибку при очистке окружения процесса");
+        }
+        for (const std::string& entry : custom_env) {
+            const std::string::size_type eq_pos = entry.find('=');
+            if (eq_pos == std::string::npos || eq_pos == 0) {
+                throw std::runtime_error("некорректная переменная окружения: '" + entry + "'");
+            }
+            const std::string name = entry.substr(0, eq_pos);
+            const std::string value = entry.substr(eq_pos + 1);
+            if (::setenv(name.c_str(), value.c_str(), 1) < 0) {
+                throw std::runtime_error(
+                    "setenv(\"" + name + "\"): " + std::string(std::strerror(errno))
+                );
+            }
+        }
+        return;
+    }
+
     const char* raw_term = ::getenv("TERM");
     const std::string term = (raw_term != nullptr && raw_term[0] != '\0')
         ? std::string(raw_term)
@@ -433,9 +462,17 @@ int child_entrypoint(void* arg) {
         }
 
         setup_uts_namespace(ctx->config.hostname);
-        setup_mount_namespace(ctx->config.rootfs_path);
+        setup_mount_namespace(ctx->config.rootfs_path, ctx->config.readonly_rootfs);
+        if (!ctx->config.working_dir.empty() && ctx->config.working_dir != "/") {
+            if (::chdir(ctx->config.working_dir.c_str()) < 0) {
+                throw std::runtime_error(
+                    "chdir(\"" + ctx->config.working_dir + "\"): " +
+                    std::string(std::strerror(errno))
+                );
+            }
+        }
         close_extra_fds();
-        sanitize_environment();
+        sanitize_environment(ctx->config.env);
 
         execute_command(ctx->config.command);
     } catch (const std::exception& e) {

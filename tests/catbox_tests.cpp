@@ -1345,6 +1345,266 @@ void test_spec_cli_parsing_errors() {
     }
 }
 
+void test_oci_bundle_to_container_config() {
+    const std::filesystem::path bundle_dir =
+        std::filesystem::temp_directory_path() / "catbox_unit_bundle_dir";
+
+    {
+        const catbox::OciSpec spec = catbox::default_oci_spec();
+        const catbox::ContainerConfig cfg = catbox::container_config_from_oci_spec(spec, bundle_dir);
+        CATBOX_EXPECT(std::filesystem::path(cfg.rootfs_path) == (bundle_dir / "rootfs").lexically_normal());
+        CATBOX_EXPECT(cfg.hostname == "catbox");
+        CATBOX_EXPECT(cfg.command == std::vector<std::string>{"/bin/sh"});
+        CATBOX_EXPECT(cfg.env == spec.process.env);
+        CATBOX_EXPECT(cfg.working_dir == "/");
+        CATBOX_EXPECT(!cfg.readonly_rootfs);
+        CATBOX_EXPECT(cfg.container_id.empty());
+        CATBOX_EXPECT(!cfg.memory_limit_bytes.has_value());
+        CATBOX_EXPECT(!cfg.cpu_limit.has_value());
+        CATBOX_EXPECT(!cfg.pids_limit.has_value());
+    }
+
+    {
+        const std::filesystem::path abs_rootfs =
+            (std::filesystem::temp_directory_path() / "catbox_abs_rootfs").lexically_normal();
+        catbox::OciSpec spec = catbox::default_oci_spec();
+        spec.root.path = abs_rootfs.string();
+        spec.root.readonly = true;
+        spec.hostname = "oci-node";
+        spec.process.args = {"/bin/sh", "-c", "pwd"};
+        spec.process.env = {"PATH=/bin", "FOO=bar"};
+        spec.process.cwd = "/app";
+        spec.linux_config.cgroups_path = "/catbox/web-01";
+        catbox::OciLinuxResources res;
+        res.memory = catbox::OciMemoryResources{std::uint64_t{67108864}};
+        res.cpu = catbox::OciCpuResources{std::uint64_t{25000}, std::uint64_t{50000}};
+        res.pids = catbox::OciPidsResources{std::uint64_t{48}};
+        spec.linux_config.resources = res;
+
+        const catbox::ContainerConfig cfg = catbox::container_config_from_oci_spec(spec, bundle_dir);
+        CATBOX_EXPECT(cfg.rootfs_path == abs_rootfs.string());
+        CATBOX_EXPECT(cfg.readonly_rootfs);
+        CATBOX_EXPECT(cfg.hostname == "oci-node");
+        CATBOX_EXPECT(cfg.command == (std::vector<std::string>{"/bin/sh", "-c", "pwd"}));
+        CATBOX_EXPECT(cfg.env == (std::vector<std::string>{"PATH=/bin", "FOO=bar"}));
+        CATBOX_EXPECT(cfg.working_dir == "/app");
+        CATBOX_EXPECT(cfg.container_id == "web-01");
+        CATBOX_EXPECT(cfg.memory_limit_bytes == std::uint64_t{67108864});
+        CATBOX_EXPECT(cfg.cpu_limit.has_value());
+        if (cfg.cpu_limit.has_value()) {
+            CATBOX_EXPECT(cfg.cpu_limit->quota_us == std::uint64_t{25000});
+            CATBOX_EXPECT(cfg.cpu_limit->period_us == std::uint64_t{50000});
+        }
+        CATBOX_EXPECT(cfg.pids_limit == std::uint64_t{48});
+    }
+
+    {
+        catbox::OciSpec spec = catbox::default_oci_spec();
+        spec.linux_config.cgroups_path = "catbox/web-02";
+        catbox::OciLinuxResources res;
+        res.cpu = catbox::OciCpuResources{std::uint64_t{50000}, std::nullopt};
+        spec.linux_config.resources = res;
+
+        const catbox::ContainerConfig cfg = catbox::container_config_from_oci_spec(spec, bundle_dir);
+        CATBOX_EXPECT(cfg.container_id == "web-02");
+        CATBOX_EXPECT(cfg.cpu_limit.has_value());
+        if (cfg.cpu_limit.has_value()) {
+            CATBOX_EXPECT(cfg.cpu_limit->quota_us == std::uint64_t{50000});
+            CATBOX_EXPECT(cfg.cpu_limit->period_us == std::uint64_t{100000});
+        }
+
+        spec.linux_config.cgroups_path = "web-03";
+        const catbox::ContainerConfig cfg_direct = catbox::container_config_from_oci_spec(spec, bundle_dir);
+        CATBOX_EXPECT(cfg_direct.container_id == "web-03");
+    }
+
+    {
+        catbox::OciSpec bad_cg = catbox::default_oci_spec();
+        bad_cg.linux_config.cgroups_path = "/system.slice/foo.scope";
+        bool threw = false;
+        try {
+            (void)catbox::container_config_from_oci_spec(bad_cg, bundle_dir);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CATBOX_EXPECT(threw);
+    }
+
+    {
+        catbox::OciSpec bad_ns = catbox::default_oci_spec();
+        bad_ns.linux_config.namespaces.push_back({"network", "/proc/1/ns/net"});
+        bool threw = false;
+        try {
+            (void)catbox::container_config_from_oci_spec(bad_ns, bundle_dir);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CATBOX_EXPECT(threw);
+    }
+
+    const std::filesystem::path tmp_root =
+        std::filesystem::temp_directory_path() /
+        ("catbox_bundle_io_" + std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    std::filesystem::create_directories(tmp_root);
+    TempDirGuard dir_guard(tmp_root);
+
+    bool threw_empty = false;
+    try {
+        (void)catbox::load_oci_bundle(std::filesystem::path{});
+    } catch (const std::runtime_error&) {
+        threw_empty = true;
+    }
+    CATBOX_EXPECT(threw_empty);
+
+    bool threw_missing_dir = false;
+    try {
+        (void)catbox::load_oci_bundle(tmp_root / "missing");
+    } catch (const std::runtime_error&) {
+        threw_missing_dir = true;
+    }
+    CATBOX_EXPECT(threw_missing_dir);
+
+    bool threw_no_config = false;
+    try {
+        (void)catbox::load_oci_bundle(tmp_root);
+    } catch (const std::runtime_error&) {
+        threw_no_config = true;
+    }
+    CATBOX_EXPECT(threw_no_config);
+
+    const std::filesystem::path not_dir = tmp_root / "plain_file";
+    {
+        std::ofstream out(not_dir);
+        out << "file\n";
+    }
+    bool threw_not_dir = false;
+    try {
+        (void)catbox::load_oci_bundle(not_dir);
+    } catch (const std::runtime_error&) {
+        threw_not_dir = true;
+    }
+    CATBOX_EXPECT(threw_not_dir);
+}
+
+void test_run_cli_bundle_parsing() {
+    const std::filesystem::path bundle_dir =
+        std::filesystem::temp_directory_path() /
+        ("catbox_run_bundle_" + std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    std::filesystem::remove_all(bundle_dir, ec);
+    std::filesystem::create_directories(bundle_dir);
+    TempDirGuard dir_guard(bundle_dir);
+
+    catbox::OciSpec spec = catbox::default_oci_spec();
+    spec.hostname = "bundle-box";
+    spec.root.path = "rootfs";
+    spec.root.readonly = true;
+    spec.process.args = {"/bin/sh", "-c", "pwd"};
+    spec.process.env = {"PATH=/bin", "APP=ok"};
+    spec.process.cwd = "/tmp";
+    spec.linux_config.cgroups_path = "/catbox/bundle-id";
+    catbox::OciLinuxResources res;
+    res.memory = catbox::OciMemoryResources{std::uint64_t{33554432}};
+    res.cpu = catbox::OciCpuResources{std::uint64_t{25000}, std::uint64_t{100000}};
+    res.pids = catbox::OciPidsResources{std::uint64_t{16}};
+    spec.linux_config.resources = res;
+    catbox::save_oci_spec_file(bundle_dir / "config.json", spec, true);
+
+    const std::string bundle_str = bundle_dir.string();
+    const std::string bundle_eq = "--bundle=" + bundle_str;
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--bundle", bundle_str};
+        const catbox::ParseResult parsed = catbox::parse_run_args(args);
+        CATBOX_EXPECT(parsed.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(parsed.config.has_value());
+        if (parsed.config.has_value()) {
+            CATBOX_EXPECT(std::filesystem::path(parsed.config->rootfs_path) == (bundle_dir / "rootfs").lexically_normal());
+            CATBOX_EXPECT(parsed.config->hostname == "bundle-box");
+            CATBOX_EXPECT(parsed.config->container_id == "bundle-id");
+            CATBOX_EXPECT(parsed.config->readonly_rootfs);
+            CATBOX_EXPECT(parsed.config->working_dir == "/tmp");
+            CATBOX_EXPECT(parsed.config->env == (std::vector<std::string>{"PATH=/bin", "APP=ok"}));
+            CATBOX_EXPECT(parsed.config->command == (std::vector<std::string>{"/bin/sh", "-c", "pwd"}));
+            CATBOX_EXPECT(parsed.config->memory_limit_bytes == std::uint64_t{33554432});
+            CATBOX_EXPECT(parsed.config->cpu_limit.has_value() && parsed.config->cpu_limit->quota_us == std::uint64_t{25000});
+            CATBOX_EXPECT(parsed.config->pids_limit == std::uint64_t{16});
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "-b", bundle_str};
+        const catbox::ParseResult parsed = catbox::parse_run_args(args);
+        CATBOX_EXPECT(parsed.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(parsed.config.has_value());
+        if (parsed.config.has_value()) {
+            CATBOX_EXPECT(parsed.config->hostname == "bundle-box");
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", bundle_eq};
+        const catbox::ParseResult parsed = catbox::parse_run_args(args);
+        CATBOX_EXPECT(parsed.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(parsed.config.has_value());
+        if (parsed.config.has_value()) {
+            CATBOX_EXPECT(parsed.config->container_id == "bundle-id");
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--bundle", bundle_str, "--hostname", "override-box",
+            "--id", "override-id", "--memory", "64M", "--cpu", "0.5", "--pids", "64",
+            "--verbose", "--new-session", "--", "/bin/echo", "hi"
+        };
+        const catbox::ParseResult parsed = catbox::parse_run_args(args);
+        CATBOX_EXPECT(parsed.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(parsed.config.has_value());
+        if (parsed.config.has_value()) {
+            CATBOX_EXPECT(std::filesystem::path(parsed.config->rootfs_path) == (bundle_dir / "rootfs").lexically_normal());
+            CATBOX_EXPECT(parsed.config->env == (std::vector<std::string>{"PATH=/bin", "APP=ok"}));
+            CATBOX_EXPECT(parsed.config->working_dir == "/tmp");
+            CATBOX_EXPECT(parsed.config->readonly_rootfs);
+            CATBOX_EXPECT(parsed.config->hostname == "override-box");
+            CATBOX_EXPECT(parsed.config->container_id == "override-id");
+            CATBOX_EXPECT(parsed.config->memory_limit_bytes == std::uint64_t{64} * 1024U * 1024U);
+            CATBOX_EXPECT(parsed.config->cpu_limit.has_value() && parsed.config->cpu_limit->quota_us == std::uint64_t{50000});
+            CATBOX_EXPECT(parsed.config->pids_limit == std::uint64_t{64});
+            CATBOX_EXPECT(parsed.config->verbose);
+            CATBOX_EXPECT(parsed.config->new_session);
+            CATBOX_EXPECT(parsed.config->command == (std::vector<std::string>{"/bin/echo", "hi"}));
+        }
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--bundle", "/nonexistent", "--help"};
+        const catbox::ParseResult parsed = catbox::parse_run_args(args);
+        CATBOX_EXPECT(parsed.status == catbox::ParseStatus::HelpRequested);
+        CATBOX_EXPECT(!parsed.config.has_value());
+    }
+
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"catbox", "run", "--bundle", bundle_str, "--rootfs", "/tmp/r"},
+        {"catbox", "run", "-b", bundle_str, "--rootfs", "/tmp/r"},
+        {"catbox", "run", "--bundle"},
+        {"catbox", "run", "-b"},
+        {"catbox", "run", "--bundle="},
+        {"catbox", "run", "--bundle", ""},
+        {"catbox", "run", "--bundle", "/nonexistent/catbox/bundle/path_for_test"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        CerrCapture capture;
+        const catbox::ParseResult parsed = catbox::parse_run_args(args);
+        CATBOX_EXPECT(parsed.status == catbox::ParseStatus::Error);
+        CATBOX_EXPECT(!parsed.config.has_value());
+        CATBOX_EXPECT(!capture.str().empty());
+    }
+}
+
 }
 
 int main() {
@@ -1369,6 +1629,8 @@ int main() {
     test_oci_spec_file_io();
     test_spec_cli_parsing_valid();
     test_spec_cli_parsing_errors();
+    test_oci_bundle_to_container_config();
+    test_run_cli_bundle_parsing();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

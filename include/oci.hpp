@@ -1,5 +1,6 @@
 #pragma once
 
+#include "container.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -90,5 +91,7 @@ std::string serialize_oci_spec(const OciSpec& spec, int indent = 2);
 OciSpec parse_oci_spec(std::string_view json_text);
 OciSpec load_oci_spec_file(const std::filesystem::path& file_path);
 void save_oci_spec_file(const std::filesystem::path& file_path, const OciSpec& spec, bool overwrite = false);
+ContainerConfig container_config_from_oci_spec(const OciSpec& spec, const std::filesystem::path& bundle_dir);
+ContainerConfig load_oci_bundle(const std::filesystem::path& bundle_dir);
 
 }

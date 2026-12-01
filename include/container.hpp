@@ -20,6 +20,9 @@ struct ContainerConfig {
     std::optional<CpuLimit> cpu_limit;
     std::optional<std::uint64_t> pids_limit;
     std::vector<std::string> command;
+    std::vector<std::string> env;
+    std::string working_dir = "/";
+    bool readonly_rootfs = false;
     bool verbose = false;
     bool new_session = false;
 };

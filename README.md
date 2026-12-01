@@ -122,6 +122,7 @@ catbox/
 
 * **Интеграция `nlohmann/json` и модель OCI Runtime Spec (`oci.hpp` / `oci.cpp`):** поиск системного пакета `nlohmann-json3-dev` с автоматическим fallback на `FetchContent` (`v3.11.3`, SHA-256), структуры `OciSpec`, генерация конфигурации по умолчанию (`default_oci_spec`), сериализация и строгий разбор/валидация `config.json` (`ociVersion`, `hostname`, `root`, `process`, `mounts`, `linux.namespaces`, `linux.resources`).
 * **Генерация шаблона спецификации (`catbox spec`):** создание стандартного `config.json` без прав `root` с поддержкой флагов `--bundle`/`-b`, `--output`/`-o`, `--rootfs`, `--hostname`, `--force`/`-f` и `--help`/`-h`, а также проверкой существования целевого файла и родительского каталога.
+* **Запуск из OCI Bundle (`catbox run --bundle`):** чтение `<PATH>/config.json`, разрешение относительного `root.path` от каталога bundle, применение `hostname`, `root.readonly`, `process.args`, `process.env`, `process.cwd`, `linux.cgroupsPath` и лимитов `linux.resources` (`memory`, `cpu`, `pids`) с возможностью переопределения отдельных параметров через CLI.
 
 ---
 
@@ -180,6 +181,9 @@ catbox run --help
 # Запуск интерактивного шелла с собственным именем хоста, ID cgroup и лимитами памяти (64 МБ), CPU (0.5 ядра) и процессов (64)
 sudo catbox run --id mybox --memory 64M --cpu 0.5 --pids 64 --rootfs .rootfs/busybox --hostname mybox /bin/sh
 
+# Запуск контейнера напрямую из каталога OCI bundle (команда, лимиты и rootfs берутся из config.json)
+sudo catbox run --bundle ./my-bundle
+
 # С диагностикой рантайма в stderr и разделителем '--' перед командой
 sudo catbox run --verbose --rootfs .rootfs/busybox --hostname=mybox -- /bin/sh -c "hostname && cat /proc/1/cgroup"
 
@@ -233,8 +237,7 @@ drwxr-xr-x    2 root     root          4096 sys
 - [ ] **Этап 3: Поддержка спецификации OCI (config.json) и безопасность**
   - [x] Интеграция легковесного JSON-парсера (`nlohmann/json`).
   - [x] Команда `catbox spec` для генерации стандартного шаблона спецификации `config.json`.
-  - [ ] Команда `catbox spec` для генерации стандартного шаблона спецификации `config.json`.
-  - [ ] Поддержка запуска из OCI Bundle (`catbox run --bundle <PATH>`).
+  - [x] Поддержка запуска из OCI Bundle (`catbox run --bundle <PATH>`).
   - [ ] Сброс опасных POSIX capabilities (`libcap`).
   - [ ] Запрет повышения привилегий через `prctl(PR_SET_NO_NEW_PRIVS)`.
   - [ ] Безопасное монтирование узлов `/dev` (`null`, `zero`, `urandom`).

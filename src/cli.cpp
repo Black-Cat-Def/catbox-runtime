@@ -1,7 +1,10 @@
 #include "cli.hpp"
 #include "cgroup.hpp"
+#include "oci.hpp"
 #include <climits>
 #include <cstddef>
+#include <exception>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <unistd.h>
@@ -94,6 +97,7 @@ void print_help() {
     std::cout << "catbox — контейнерный рантайм для Linux (C++17, namespaces, pivot_root, cgroups v2)\n\n"
               << "Использование:\n"
               << "  catbox run [OPTIONS] --rootfs <PATH> [--] <COMMAND> [ARGS...]   Запуск процесса в изолированном контейнере\n"
+              << "  catbox run [OPTIONS] --bundle <PATH> [--] [COMMAND [ARGS...]]   Запуск контейнера из каталога OCI bundle\n"
               << "  catbox run --help, -h                                            Справка по подкоманде run\n"
               << "  catbox spec [OPTIONS]                                            Сгенерировать стандартный шаблон OCI config.json\n"
               << "  catbox spec --help, -h                                           Справка по подкоманде spec\n"
@@ -103,19 +107,21 @@ void print_help() {
 
 void print_run_help() {
     std::cout << "Использование:\n"
-              << "  catbox run [OPTIONS] --rootfs <PATH> [--] <COMMAND> [ARGS...]\n\n"
-              << "Обязательные параметры:\n"
-              << "  --rootfs <PATH>, --rootfs=<PATH>       Путь к каталогу корневой файловой системы (rootfs)\n\n"
+              << "  catbox run [OPTIONS] --rootfs <PATH> [--] <COMMAND> [ARGS...]\n"
+              << "  catbox run [OPTIONS] --bundle <PATH> [--] [COMMAND [ARGS...]]\n\n"
+              << "Источник конфигурации (указывается один из параметров):\n"
+              << "  --rootfs <PATH>, --rootfs=<PATH>              Путь к каталогу корневой файловой системы (rootfs)\n"
+              << "  --bundle <PATH>, --bundle=<PATH>, -b <PATH>   Каталог OCI bundle с файлом config.json (команда в CLI опциональна)\n\n"
               << "Опции:\n"
-              << "  --id <ID>, --id=<ID>                   Идентификатор контейнера и группы cgroups v2 (по умолчанию: cg-<PID>)\n"
-              << "  --hostname <NAME>, --hostname=<NAME>   Имя хоста в UTS-пространстве имён (по умолчанию: catbox)\n"
-              << "  --memory <LIMIT>, --memory=<LIMIT>     Лимит оперативной памяти memory.max (например: 64M, 512MiB, 1G)\n"
-              << "  --cpu <CORES>, --cpu=<CORES>           Лимит процессорного времени cpu.max в ядрах (например: 0.5, 1, 2.5)\n"
-              << "  --pids <COUNT>, --pids=<COUNT>         Максимальное число процессов/потоков pids.max (1..4194304)\n"
-              << "  --verbose                              Выводить диагностические сообщения рантайма в stderr\n"
-              << "  --new-session                          Создать новую сессию терминала (setsid) перед execvp\n"
-              << "  --help, -h                             Показать эту справку и выйти\n"
-              << "  --                                     Конец опций рантайма (далее передаётся команда контейнера)\n";
+              << "  --id <ID>, --id=<ID>                          Идентификатор контейнера и группы cgroups v2 (по умолчанию: cg-<PID>)\n"
+              << "  --hostname <NAME>, --hostname=<NAME>          Имя хоста в UTS-пространстве имён (по умолчанию: catbox)\n"
+              << "  --memory <LIMIT>, --memory=<LIMIT>            Лимит оперативной памяти memory.max (например: 64M, 512MiB, 1G)\n"
+              << "  --cpu <CORES>, --cpu=<CORES>                  Лимит процессорного времени cpu.max в ядрах (например: 0.5, 1, 2.5)\n"
+              << "  --pids <COUNT>, --pids=<COUNT>                Максимальное число процессов/потоков pids.max (1..4194304)\n"
+              << "  --verbose                                     Выводить диагностические сообщения рантайма в stderr\n"
+              << "  --new-session                                 Создать новую сессию терминала (setsid) перед execvp\n"
+              << "  --help, -h                                    Показать эту справку и выйти\n"
+              << "  --                                            Конец опций рантайма (далее передаётся команда контейнера)\n";
 }
 
 void print_spec_help() {
@@ -307,6 +313,15 @@ std::optional<std::uint64_t> parse_pids_limit(std::string_view text) {
 
 ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     ContainerConfig config;
+    bool has_bundle = false;
+    std::string_view bundle_path;
+    bool has_rootfs = false;
+    bool has_hostname = false;
+    bool has_id = false;
+    std::optional<std::uint64_t> cli_memory;
+    std::optional<CpuLimit> cli_cpu;
+    std::optional<std::uint64_t> cli_pids;
+    std::vector<std::string> cli_command;
     std::size_t i = 2;
 
     while (i < args.size()) {
@@ -322,7 +337,21 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
         }
 
         std::string_view value;
-        OptionMatch match = parse_value_option(args, i, "--rootfs", "--rootfs=", value);
+        OptionMatch match = parse_short_or_long_option(args, i, "--bundle", "--bundle=", "-b", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            if (value.empty()) {
+                std::cerr << "catbox: путь --bundle не может быть пустым\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            has_bundle = true;
+            bundle_path = value;
+            continue;
+        }
+
+        match = parse_value_option(args, i, "--rootfs", "--rootfs=", value);
         if (match == OptionMatch::MissingValue) {
             return {ParseStatus::Error, std::nullopt};
         }
@@ -332,6 +361,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                 return {ParseStatus::Error, std::nullopt};
             }
             config.rootfs_path = std::string(value);
+            has_rootfs = true;
             continue;
         }
 
@@ -347,6 +377,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                 return {ParseStatus::Error, std::nullopt};
             }
             config.hostname = std::string(value);
+            has_hostname = true;
             continue;
         }
 
@@ -361,6 +392,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                 return {ParseStatus::Error, std::nullopt};
             }
             config.container_id = std::string(value);
+            has_id = true;
             continue;
         }
 
@@ -375,7 +407,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                           << "' (ожидается размер >= 4096 байт, например: 64M, 512MiB, 1G)\n";
                 return {ParseStatus::Error, std::nullopt};
             }
-            config.memory_limit_bytes = parsed_memory;
+            cli_memory = parsed_memory;
             continue;
         }
 
@@ -390,7 +422,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                           << "' (ожидается число ядер >= 0.01 с точностью до 0.00001, например: 0.5, 1, 2.5)\n";
                 return {ParseStatus::Error, std::nullopt};
             }
-            config.cpu_limit = parsed_cpu;
+            cli_cpu = parsed_cpu;
             continue;
         }
 
@@ -405,7 +437,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                           << "' (ожидается целое число в диапазоне 1..4194304)\n";
                 return {ParseStatus::Error, std::nullopt};
             }
-            config.pids_limit = parsed_pids;
+            cli_pids = parsed_pids;
             continue;
         }
 
@@ -424,8 +456,48 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     }
 
     while (i < args.size()) {
-        config.command.emplace_back(args[i]);
+        cli_command.emplace_back(args[i]);
         ++i;
+    }
+
+    if (has_bundle && has_rootfs) {
+        std::cerr << "catbox: флаги --bundle и --rootfs нельзя использовать одновременно\n";
+        return {ParseStatus::Error, std::nullopt};
+    }
+
+    if (has_bundle) {
+        try {
+            ContainerConfig bundle_config = load_oci_bundle(std::filesystem::path(bundle_path));
+            if (has_hostname) {
+                bundle_config.hostname = config.hostname;
+            }
+            if (has_id) {
+                bundle_config.container_id = config.container_id;
+            }
+            if (cli_memory.has_value()) {
+                bundle_config.memory_limit_bytes = cli_memory;
+            }
+            if (cli_cpu.has_value()) {
+                bundle_config.cpu_limit = cli_cpu;
+            }
+            if (cli_pids.has_value()) {
+                bundle_config.pids_limit = cli_pids;
+            }
+            if (!cli_command.empty()) {
+                bundle_config.command = std::move(cli_command);
+            }
+            bundle_config.verbose = config.verbose;
+            bundle_config.new_session = config.new_session;
+            return {ParseStatus::Ok, std::move(bundle_config)};
+        } catch (const std::exception& e) {
+            const std::string_view msg = e.what();
+            if (starts_with(msg, "catbox:")) {
+                std::cerr << msg << "\n";
+            } else {
+                std::cerr << "catbox: " << msg << "\n";
+            }
+            return {ParseStatus::Error, std::nullopt};
+        }
     }
 
     if (config.rootfs_path.empty()) {
@@ -433,10 +505,15 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
         return {ParseStatus::Error, std::nullopt};
     }
 
-    if (config.command.empty()) {
+    if (cli_command.empty()) {
         std::cerr << "catbox: не указана команда для выполнения в контейнере\n";
         return {ParseStatus::Error, std::nullopt};
     }
+
+    config.memory_limit_bytes = cli_memory;
+    config.cpu_limit = cli_cpu;
+    config.pids_limit = cli_pids;
+    config.command = std::move(cli_command);
 
     return {ParseStatus::Ok, std::move(config)};
 }

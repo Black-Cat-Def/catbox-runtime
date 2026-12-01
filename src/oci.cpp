@@ -1,4 +1,5 @@
 #include "oci.hpp"
+#include "cgroup.hpp"
 #include "cli.hpp"
 
 #include <cstdint>
@@ -795,6 +796,100 @@ void save_oci_spec_file(const std::filesystem::path& file_path, const OciSpec& s
             "catbox: ошибка записи файла OCI-спецификации '" + file_path.string() + "'"
         );
     }
+}
+
+namespace {
+
+std::string extract_container_id_from_cgroups_path(std::string_view cgroups_path) {
+    if (cgroups_path.empty()) {
+        return "";
+    }
+
+    constexpr std::string_view kSlashCatbox = "/catbox/";
+    constexpr std::string_view kCatbox = "catbox/";
+    std::string_view candidate = cgroups_path;
+
+    if (candidate.size() >= kSlashCatbox.size() &&
+        candidate.substr(0, kSlashCatbox.size()) == kSlashCatbox) {
+        candidate.remove_prefix(kSlashCatbox.size());
+    } else if (candidate.size() >= kCatbox.size() &&
+               candidate.substr(0, kCatbox.size()) == kCatbox) {
+        candidate.remove_prefix(kCatbox.size());
+    }
+
+    if (!is_valid_container_id(candidate)) {
+        throw std::runtime_error(
+            "catbox: неподдерживаемый формат linux.cgroupsPath '" + std::string(cgroups_path) +
+            "' (ожидается <id> или /catbox/<id>)"
+        );
+    }
+
+    return std::string(candidate);
+}
+
+}
+
+ContainerConfig container_config_from_oci_spec(const OciSpec& spec, const std::filesystem::path& bundle_dir) {
+    validate_oci_spec(spec);
+
+    for (const OciNamespace& ns_entry : spec.linux_config.namespaces) {
+        if (!ns_entry.path.empty()) {
+            throw std::runtime_error(
+                "catbox: подключение к существующим пространствам имён через linux.namespaces[].path пока не поддерживается"
+            );
+        }
+    }
+
+    std::filesystem::path root_p(spec.root.path);
+    if (root_p.is_relative()) {
+        root_p = bundle_dir / root_p;
+    }
+
+    ContainerConfig config;
+    config.rootfs_path = root_p.lexically_normal().string();
+    config.hostname = spec.hostname;
+    config.command = spec.process.args;
+    config.env = spec.process.env;
+    config.working_dir = spec.process.cwd;
+    config.readonly_rootfs = spec.root.readonly;
+    config.container_id = extract_container_id_from_cgroups_path(spec.linux_config.cgroups_path);
+
+    if (spec.linux_config.resources.has_value()) {
+        const OciLinuxResources& res = *spec.linux_config.resources;
+        if (res.memory.has_value() && res.memory->limit.has_value()) {
+            config.memory_limit_bytes = *res.memory->limit;
+        }
+        if (res.cpu.has_value() && res.cpu->quota.has_value()) {
+            config.cpu_limit = CpuLimit{*res.cpu->quota, res.cpu->period.value_or(100000U)};
+        }
+        if (res.pids.has_value() && res.pids->limit.has_value()) {
+            config.pids_limit = *res.pids->limit;
+        }
+    }
+
+    return config;
+}
+
+ContainerConfig load_oci_bundle(const std::filesystem::path& bundle_dir) {
+    if (bundle_dir.empty()) {
+        throw std::runtime_error("catbox: путь к каталогу OCI bundle не может быть пустым");
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(bundle_dir, ec) || ec) {
+        throw std::runtime_error(
+            "catbox: каталог OCI bundle не найден: '" + bundle_dir.string() + "'"
+        );
+    }
+
+    if (!std::filesystem::is_directory(bundle_dir, ec) || ec) {
+        throw std::runtime_error(
+            "catbox: путь '" + bundle_dir.string() + "' не является каталогом OCI bundle"
+        );
+    }
+
+    const OciSpec spec = load_oci_spec_file(bundle_dir / "config.json");
+    return container_config_from_oci_spec(spec, bundle_dir);
 }
 
 }
