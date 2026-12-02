@@ -147,7 +147,7 @@ catbox/
 ### 1. Подготовка окружения (в Linux / WSL2 Ubuntu)
 
 ```bash
-sudo apt update && sudo apt install -y build-essential cmake curl pkg-config libcap-dev nlohmann-json3-dev
+sudo apt update && sudo apt install -y build-essential cmake curl pkg-config libcap-dev nlohmann-json3-dev busybox-static
 ```
 
 ### 2. Подготовка минимального rootfs (BusyBox)
@@ -157,7 +157,7 @@ chmod +x scripts/fetch_rootfs.sh
 ./scripts/fetch_rootfs.sh
 ```
 
-Скрипт проверяет архитектуру (`x86_64`), скачивает бинарник BusyBox, сверяет его контрольную сумму SHA-256 и создаёт символические ссылки для всех встроенных утилит.
+При наличии в системе пакета `busybox-static` скрипт использует локальный статический бинарник (без обращения к сети); иначе для `x86_64` скачивает официальный бинарник BusyBox с проверкой контрольной суммы SHA-256 и создаёт символические ссылки для всех встроенных утилит.
 
 ### 3. Сборка, тестирование и установка проекта
 
