@@ -1,6 +1,6 @@
 # catbox
 
-Легковесный контейнерный рантайм на C++17 для Linux, реализующий изоляцию процессов и файловой системы на базе механизмов ядра (Namespaces, `pivot_root`) и управление жизненным циклом контрольных групп cgroups v2. В следующих шагах дорожной карты проект расширяется поддержкой квот ресурсов (`memory.max`, `cpu.max`, `pids.max`), спецификации OCI (`config.json`), сброса capabilities и сбором телеметрии.
+Легковесный контейнерный рантайм на C++17 для Linux, реализующий изоляцию процессов и файловой системы на базе механизмов ядра (Namespaces, `pivot_root`, изолированный `/dev`), управление жизненным циклом контрольных групп cgroups v2 (`memory.max`, `cpu.max`, `pids.max`), поддержку спецификации OCI (`config.json`, `catbox spec`, `--bundle`), сброс POSIX capabilities и `PR_SET_NO_NEW_PRIVS`. В следующем этапе дорожной карты проект расширяется сбором телеметрии и бенчмарками.
 
 Проект исследует и реализует низкоуровневые примитивы операционной системы Linux, лежащие в основе промышленных OCI-рантаймов (`runc`, `crun`), без использования сторонних демонов (демонических прослоек вроде `dockerd`).
 
@@ -39,6 +39,7 @@ sequenceDiagram
     Container->>Container: setup_mount_namespace (MS_PRIVATE, bind-mount rootfs)
     Container->>Container: chdir(rootfs) + pivot_root(".", ".") + umount2(".", MNT_DETACH) + chdir("/")
     Container->>Container: mount("proc", "/proc", "proc")
+    Container->>Container: setup_dev_filesystem (/dev tmpfs: null, zero, full, random, urandom, tty)
     Container->>Container: close_extra_fds() + sanitize_environment(clearenv)
     Container->>Container: apply_capabilities (PR_CAPBSET_DROP + libcap + ambient)
     Container->>Container: prctl(PR_SET_NO_NEW_PRIVS, 1)
@@ -122,13 +123,14 @@ catbox/
 * **Безопасная привязка процесса:** запись хостового PID потомка в `cgroup.procs` выполняется до разблокировки `SyncPipe`, поэтому целевая команда с момента `execvp` уже работает в условиях применённых ограничений.
 * **RAII-очистка:** удаление `/sys/fs/cgroup/catbox/<id>` через `rmdir` выполняется автоматически после завершения и сбора (`waitpid`) дочернего процесса, включая аварийные ветки с исключениями.
 
-### Этап 3: Поддержка спецификации OCI и безопасность (В разработке)
+### Этап 3: Поддержка спецификации OCI и безопасность (Готов)
 
 * **Интеграция `nlohmann/json` и модель OCI Runtime Spec (`oci.hpp` / `oci.cpp`):** поиск системного пакета `nlohmann-json3-dev` с автоматическим fallback на `FetchContent` (`v3.11.3`, SHA-256), структуры `OciSpec`, генерация конфигурации по умолчанию (`default_oci_spec`), сериализация и строгий разбор/валидация `config.json` (`ociVersion`, `hostname`, `root`, `process`, `mounts`, `linux.namespaces`, `linux.resources`).
 * **Генерация шаблона спецификации (`catbox spec`):** создание стандартного `config.json` без прав `root` с поддержкой флагов `--bundle`/`-b`, `--output`/`-o`, `--rootfs`, `--hostname`, `--force`/`-f` и `--help`/`-h`, а также проверкой существования целевого файла и родительского каталога.
 * **Запуск из OCI Bundle (`catbox run --bundle`):** чтение `<PATH>/config.json`, разрешение относительного `root.path` от каталога bundle, применение `hostname`, `root.readonly`, `process.args`, `process.env`, `process.cwd`, `linux.cgroupsPath` и лимитов `linux.resources` (`memory`, `cpu`, `pids`) с возможностью переопределения отдельных параметров через CLI.
 * **Сброс POSIX capabilities (`libcap` + `prctl`):** безопасный профиль из 11 возможностей по умолчанию (без `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_PTRACE` и др.), очистка bounding set (`PR_CAPBSET_DROP`) и `CapAmb` (`PR_CAP_AMBIENT_CLEAR_ALL`), применение `CapPrm`/`CapEff`/`CapInh` через `libcap`, проверка инвариантов ядра и настройка через `process.capabilities` или флаги `--cap-drop` / `--cap-add`.
 * **Запрет повышения привилегий (`PR_SET_NO_NEW_PRIVS`):** необратимая блокировка получения новых привилегий при `execve` через `prctl(PR_SET_NO_NEW_PRIVS, 1)` (включена по умолчанию для `--rootfs`, управляется полем `process.noNewPrivileges` в OCI `config.json` и флагами `--no-new-privileges` / `--allow-new-privileges`).
+* **Безопасное монтирование `/dev` (`tmpfs`):** защита точек монтирования `/proc` и `/dev` через `lstat` (запрет символических ссылок), монтирование изолированной `tmpfs` (`MS_NOSUID | MS_NOEXEC | MS_STRICTATIME`), создание символьных устройств `null`, `zero`, `full`, `random`, `urandom`, `tty` (`0666`) и стандартных ссылок `fd`, `stdin`, `stdout`, `stderr` до перемонтирования `/` в read-only и до сброса `CAP_MKNOD`.
 
 ---
 
@@ -243,13 +245,13 @@ drwxr-xr-x    2 root     root          4096 sys
   - [x] Ограничение процессорного времени (`cpu.max`, флаг `--cpu`).
   - [x] Ограничение числа процессов для защиты от fork-бомб (`pids.max`, флаг `--pids`).
 
-- [ ] **Этап 3: Поддержка спецификации OCI (config.json) и безопасность**
+- [x] **Этап 3: Поддержка спецификации OCI (config.json) и безопасность — ВЫПОЛНЕН**
   - [x] Интеграция легковесного JSON-парсера (`nlohmann/json`).
   - [x] Команда `catbox spec` для генерации стандартного шаблона спецификации `config.json`.
   - [x] Поддержка запуска из OCI Bundle (`catbox run --bundle <PATH>`).
   - [x] Сброс опасных POSIX capabilities (`libcap`).
   - [x] Запрет повышения привилегий через `prctl(PR_SET_NO_NEW_PRIVS)`.
-  - [ ] Безопасное монтирование узлов `/dev` (`null`, `zero`, `urandom`).
+  - [x] Безопасное монтирование узлов `/dev` (`null`, `zero`, `urandom`).
 
 - [ ] **Этап 4: Телеметрия, бенчмарки и отчет**
   - [ ] Сбор метрик ресурсов из cgroupfs (`cpu.stat`, `memory.current`, `memory.peak`, `pids.current`).

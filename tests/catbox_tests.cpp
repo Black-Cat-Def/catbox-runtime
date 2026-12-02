@@ -924,6 +924,32 @@ void test_no_new_privileges_syscall() {
     }
 }
 
+void test_default_dev_nodes() {
+    const std::vector<catbox::DeviceNodeSpec> nodes = catbox::default_dev_nodes();
+    CATBOX_EXPECT(nodes.size() == 6U);
+    if (nodes.size() == 6U) {
+        struct ExpectedNode {
+            std::string_view name;
+            unsigned int major;
+            unsigned int minor;
+        };
+        const ExpectedNode expected[] = {
+            {"null", 1U, 3U},
+            {"zero", 1U, 5U},
+            {"full", 1U, 7U},
+            {"random", 1U, 8U},
+            {"urandom", 1U, 9U},
+            {"tty", 5U, 0U},
+        };
+        for (std::size_t i = 0; i < 6U; ++i) {
+            CATBOX_EXPECT(nodes[i].name == expected[i].name);
+            CATBOX_EXPECT(nodes[i].major == expected[i].major);
+            CATBOX_EXPECT(nodes[i].minor == expected[i].minor);
+            CATBOX_EXPECT(nodes[i].mode == 0666U);
+        }
+    }
+}
+
 bool expect_parse_oci_throws(std::string_view json_text) {
     try {
         (void)catbox::parse_oci_spec(json_text);
@@ -1960,6 +1986,7 @@ int main() {
     test_cgroup_pids_limit();
     test_spawn_validation();
     test_no_new_privileges_syscall();
+    test_default_dev_nodes();
     test_oci_default_spec_and_serialization();
     test_oci_spec_parsing_custom();
     test_oci_spec_parsing_errors();

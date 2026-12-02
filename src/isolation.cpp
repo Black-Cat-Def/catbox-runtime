@@ -24,8 +24,10 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -44,6 +46,10 @@
 
 #ifndef PR_SET_NO_NEW_PRIVS
 #define PR_SET_NO_NEW_PRIVS 38
+#endif
+
+#ifndef MS_STRICTATIME
+#define MS_STRICTATIME (1UL << 24)
 #endif
 
 namespace catbox {
@@ -259,7 +265,90 @@ void setup_uts_namespace(const std::string& hostname) {
     }
 }
 
-void setup_mount_namespace(const std::string& rootfs_path_str, bool readonly_rootfs) {
+void ensure_safe_mountpoint_dir(const char* dir_path) {
+    struct stat st{};
+    if (::lstat(dir_path, &st) == 0) {
+        if (S_ISLNK(st.st_mode)) {
+            throw std::runtime_error(
+                std::string("точка монтирования '") + dir_path + "' не может быть символической ссылкой"
+            );
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            throw std::runtime_error(
+                std::string("точка монтирования '") + dir_path + "' не является каталогом"
+            );
+        }
+        return;
+    }
+
+    if (errno != ENOENT) {
+        throw std::runtime_error(
+            std::string("lstat(\"") + dir_path + "\"): " + std::strerror(errno)
+        );
+    }
+
+    if (::mkdir(dir_path, 0755U) < 0 && errno != EEXIST) {
+        throw std::runtime_error(
+            std::string("mkdir(\"") + dir_path + "\"): " + std::strerror(errno)
+        );
+    }
+}
+
+void setup_dev_filesystem(bool verbose) {
+    ensure_safe_mountpoint_dir("/dev");
+
+    const unsigned long dev_flags =
+        static_cast<unsigned long>(MS_NOSUID) |
+        static_cast<unsigned long>(MS_NOEXEC) |
+        static_cast<unsigned long>(MS_STRICTATIME);
+    if (::mount("tmpfs", "/dev", "tmpfs", dev_flags, "mode=755,size=65536k") < 0) {
+        throw std::runtime_error(
+            "mount(\"tmpfs\", \"/dev\", \"tmpfs\"): " + std::string(std::strerror(errno))
+        );
+    }
+
+    const std::vector<DeviceNodeSpec> nodes = default_dev_nodes();
+    for (const DeviceNodeSpec& node : nodes) {
+        const std::string node_path = std::string("/dev/") + node.name;
+        const mode_t node_mode = static_cast<mode_t>(S_IFCHR) | static_cast<mode_t>(node.mode);
+        const dev_t dev_num = makedev(node.major, node.minor);
+        if (::mknod(node_path.c_str(), node_mode, dev_num) < 0) {
+            throw std::runtime_error(
+                "mknod(\"" + node_path + "\"): " + std::string(std::strerror(errno))
+            );
+        }
+        if (::chmod(node_path.c_str(), static_cast<mode_t>(node.mode)) < 0) {
+            throw std::runtime_error(
+                "chmod(\"" + node_path + "\"): " + std::string(std::strerror(errno))
+            );
+        }
+    }
+
+    const struct {
+        const char* link_path;
+        const char* target;
+    } dev_symlinks[] = {
+        {"/dev/fd", "/proc/self/fd"},
+        {"/dev/stdin", "/proc/self/fd/0"},
+        {"/dev/stdout", "/proc/self/fd/1"},
+        {"/dev/stderr", "/proc/self/fd/2"},
+    };
+
+    for (const auto& item : dev_symlinks) {
+        if (::symlink(item.target, item.link_path) < 0) {
+            throw std::runtime_error(
+                std::string("symlink(\"") + item.target + "\", \"" + item.link_path + "\"): " +
+                std::strerror(errno)
+            );
+        }
+    }
+
+    if (verbose) {
+        std::cerr << "catbox [info]: смонтирован изолированный /dev (tmpfs) с узлами null, zero, full, random, urandom, tty\n";
+    }
+}
+
+void setup_mount_namespace(const std::string& rootfs_path_str, bool readonly_rootfs, bool verbose) {
     if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) < 0) {
         throw std::runtime_error(
             "mount(\"/\", MS_REC | MS_PRIVATE): " + std::string(std::strerror(errno))
@@ -296,12 +385,7 @@ void setup_mount_namespace(const std::string& rootfs_path_str, bool readonly_roo
         );
     }
 
-    std::error_code ec;
-    std::filesystem::create_directories("/proc", ec);
-    std::error_code exists_ec;
-    if (ec && !std::filesystem::exists("/proc", exists_ec)) {
-        throw std::runtime_error("create_directories(\"/proc\"): " + ec.message());
-    }
+    ensure_safe_mountpoint_dir("/proc");
 
     if (::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) < 0) {
         throw std::runtime_error(
@@ -309,6 +393,8 @@ void setup_mount_namespace(const std::string& rootfs_path_str, bool readonly_roo
             std::string(std::strerror(errno))
         );
     }
+
+    setup_dev_filesystem(verbose);
 
     if (readonly_rootfs) {
         unsigned long preserved_flags = 0;
@@ -508,7 +594,7 @@ int child_entrypoint(void* arg) {
         }
 
         setup_uts_namespace(ctx->config.hostname);
-        setup_mount_namespace(ctx->config.rootfs_path, ctx->config.readonly_rootfs);
+        setup_mount_namespace(ctx->config.rootfs_path, ctx->config.readonly_rootfs, ctx->config.verbose);
         if (!ctx->config.working_dir.empty() && ctx->config.working_dir != "/") {
             if (::chdir(ctx->config.working_dir.c_str()) < 0) {
                 throw std::runtime_error(
@@ -541,6 +627,17 @@ int child_entrypoint(void* arg) {
     return 1;
 }
 
+}
+
+std::vector<DeviceNodeSpec> default_dev_nodes() {
+    return {
+        {"null", 1U, 3U, 0666U},
+        {"zero", 1U, 5U, 0666U},
+        {"full", 1U, 7U, 0666U},
+        {"random", 1U, 8U, 0666U},
+        {"urandom", 1U, 9U, 0666U},
+        {"tty", 5U, 0U, 0666U},
+    };
 }
 
 void apply_no_new_privileges(bool verbose) {

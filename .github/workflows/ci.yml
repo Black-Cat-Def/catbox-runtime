@@ -269,3 +269,45 @@ jobs:
           NNP_BUNDLE_OFF="$(sudo ./build/catbox run --bundle "${NNP_BUNDLE_DIR}" --allow-new-privileges /bin/grep '^NoNewPrivs:' /proc/1/status)"
           printf '%s\n' "${NNP_BUNDLE_OFF}" | grep -q '^NoNewPrivs:[[:space:]]*0$'
           rm -rf "${NNP_BUNDLE_DIR}"
+
+          sudo ./build/catbox run --verbose --rootfs .rootfs/busybox /bin/sh -c '
+            set -eu
+            grep -q "tmpfs /dev tmpfs" /proc/mounts
+            for dev in null zero full random urandom tty; do
+              test -c "/dev/${dev}"
+            done
+            for link in fd stdin stdout stderr; do
+              test -L "/dev/${link}"
+            done
+            for forbidden in sda mem kmsg; do
+              test ! -e "/dev/${forbidden}"
+            done
+            echo ok >/dev/null
+            test "$(dd if=/dev/zero bs=16 count=1 2>/dev/null | wc -c)" = "16"
+            test "$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | wc -c)" = "16"
+          ' 2>"${RUNNER_TEMP}/dev.log"
+          grep -q 'смонтирован изолированный /dev (tmpfs)' "${RUNNER_TEMP}/dev.log"
+          rm -f "${RUNNER_TEMP}/dev.log"
+
+          if sudo ./build/catbox run --rootfs .rootfs/busybox /bin/mknod /dev/evil c 1 3 2>/dev/null; then
+            echo "Expected mknod inside container to fail without CAP_MKNOD"
+            exit 1
+          fi
+
+          DEV_RO_DIR="$(mktemp -d)"
+          ln -s "$(pwd)/.rootfs/busybox" "${DEV_RO_DIR}/rootfs"
+          cat > "${DEV_RO_DIR}/config.json" <<'EOF'
+          {
+            "ociVersion": "1.0.2",
+            "hostname": "ci-dev-ro",
+            "root": {
+              "path": "rootfs",
+              "readonly": true
+            },
+            "process": {
+              "args": ["/bin/sh", "-c", "test -c /dev/null && echo dev_ro_ok >/dev/null"]
+            }
+          }
+          EOF
+          sudo ./build/catbox run --bundle "${DEV_RO_DIR}"
+          rm -rf "${DEV_RO_DIR}"
