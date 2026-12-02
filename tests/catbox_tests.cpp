@@ -1,3 +1,4 @@
+#include "capabilities.hpp"
 #include "cgroup.hpp"
 #include "cli.hpp"
 #include "isolation.hpp"
@@ -1605,6 +1606,206 @@ void test_run_cli_bundle_parsing() {
     }
 }
 
+bool contains_cap(const std::vector<std::string>& caps, std::string_view target) {
+    for (const std::string& cap : caps) {
+        if (cap == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void test_capabilities_parsing_and_resolution() {
+    CATBOX_EXPECT(catbox::parse_capability_name("CAP_SYS_ADMIN") == 21);
+    CATBOX_EXPECT(catbox::parse_capability_name("SYS_ADMIN") == 21);
+    CATBOX_EXPECT(catbox::parse_capability_name("cap_net_bind_service") == 10);
+    CATBOX_EXPECT(catbox::parse_capability_name("net_bind_service") == 10);
+    CATBOX_EXPECT(catbox::parse_capability_name("CAP_CHOWN") == 0);
+    CATBOX_EXPECT(catbox::parse_capability_name("CAP_CHECKPOINT_RESTORE") == 40);
+
+    CATBOX_EXPECT(!catbox::parse_capability_name("").has_value());
+    CATBOX_EXPECT(!catbox::parse_capability_name("CAP_").has_value());
+    CATBOX_EXPECT(!catbox::parse_capability_name("CAP_FAKE_XYZ").has_value());
+    CATBOX_EXPECT(!catbox::parse_capability_name("ALL").has_value());
+
+    const std::vector<std::string> all_caps = catbox::all_known_capabilities();
+    CATBOX_EXPECT(all_caps.size() == 41U);
+    for (int cap_val = 0; cap_val <= 40; ++cap_val) {
+        const std::string cap_name = catbox::capability_value_to_name(cap_val);
+        CATBOX_EXPECT(!cap_name.empty());
+        CATBOX_EXPECT(catbox::parse_capability_name(cap_name) == cap_val);
+    }
+
+    const catbox::OciCapabilities defaults = catbox::default_oci_capabilities();
+    CATBOX_EXPECT(defaults.inheritable.empty());
+    CATBOX_EXPECT(defaults.ambient.empty());
+    CATBOX_EXPECT(contains_cap(defaults.effective, "CAP_CHOWN"));
+    CATBOX_EXPECT(contains_cap(defaults.effective, "CAP_KILL"));
+    CATBOX_EXPECT(contains_cap(defaults.effective, "CAP_NET_BIND_SERVICE"));
+    CATBOX_EXPECT(contains_cap(defaults.effective, "CAP_AUDIT_WRITE"));
+    CATBOX_EXPECT(!contains_cap(defaults.bounding, "CAP_SYS_ADMIN"));
+    CATBOX_EXPECT(!contains_cap(defaults.bounding, "CAP_NET_ADMIN"));
+    CATBOX_EXPECT(!contains_cap(defaults.bounding, "CAP_SYS_MODULE"));
+    CATBOX_EXPECT(!contains_cap(defaults.bounding, "CAP_SYS_RAWIO"));
+    CATBOX_EXPECT(!contains_cap(defaults.bounding, "CAP_SYS_PTRACE"));
+    CATBOX_EXPECT(!contains_cap(defaults.bounding, "CAP_MKNOD"));
+    CATBOX_EXPECT(!contains_cap(defaults.bounding, "CAP_DAC_READ_SEARCH"));
+    CATBOX_EXPECT(!contains_cap(defaults.bounding, "CAP_BPF"));
+
+    {
+        const catbox::OciCapabilities empty_caps =
+            catbox::resolve_capability_sets(std::nullopt, {"ALL"}, {});
+        CATBOX_EXPECT(empty_caps.bounding.empty());
+        CATBOX_EXPECT(empty_caps.effective.empty());
+        CATBOX_EXPECT(empty_caps.inheritable.empty());
+        CATBOX_EXPECT(empty_caps.permitted.empty());
+        CATBOX_EXPECT(empty_caps.ambient.empty());
+    }
+
+    {
+        const catbox::OciCapabilities minimal_caps = catbox::resolve_capability_sets(
+            std::nullopt,
+            {"all"},
+            {"net_bind_service", "CAP_KILL"}
+        );
+        const std::vector<std::string> expected{"CAP_NET_BIND_SERVICE", "CAP_KILL"};
+        CATBOX_EXPECT(minimal_caps.bounding == expected);
+        CATBOX_EXPECT(minimal_caps.effective == expected);
+        CATBOX_EXPECT(minimal_caps.permitted == expected);
+        CATBOX_EXPECT(minimal_caps.inheritable.empty());
+        CATBOX_EXPECT(minimal_caps.ambient.empty());
+    }
+
+    {
+        const catbox::OciCapabilities dropped_kill =
+            catbox::resolve_capability_sets(std::nullopt, {"KILL"}, {});
+        CATBOX_EXPECT(!contains_cap(dropped_kill.bounding, "CAP_KILL"));
+        CATBOX_EXPECT(!contains_cap(dropped_kill.effective, "CAP_KILL"));
+        CATBOX_EXPECT(!contains_cap(dropped_kill.permitted, "CAP_KILL"));
+        CATBOX_EXPECT(contains_cap(dropped_kill.effective, "CAP_NET_BIND_SERVICE"));
+    }
+
+    {
+        const catbox::OciCapabilities added_admin =
+            catbox::resolve_capability_sets(std::nullopt, {}, {"SYS_ADMIN"});
+        CATBOX_EXPECT(contains_cap(added_admin.bounding, "CAP_SYS_ADMIN"));
+        CATBOX_EXPECT(contains_cap(added_admin.effective, "CAP_SYS_ADMIN"));
+        CATBOX_EXPECT(contains_cap(added_admin.permitted, "CAP_SYS_ADMIN"));
+    }
+
+    {
+        catbox::OciCapabilities bad_unknown;
+        bad_unknown.bounding = {"CAP_NONEXISTENT"};
+        bool threw = false;
+        try {
+            catbox::validate_capability_sets(bad_unknown);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CATBOX_EXPECT(threw);
+        CATBOX_EXPECT(expect_parse_oci_throws(
+            R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"capabilities":{"bounding":["CAP_NONEXISTENT"]}}})"
+        ));
+    }
+
+    {
+        catbox::OciCapabilities bad_eff;
+        bad_eff.effective = {"CAP_KILL"};
+        bool threw = false;
+        try {
+            catbox::validate_capability_sets(bad_eff);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CATBOX_EXPECT(threw);
+        CATBOX_EXPECT(expect_parse_oci_throws(
+            R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"capabilities":{"effective":["CAP_KILL"]}}})"
+        ));
+    }
+
+    {
+        catbox::OciCapabilities bad_amb;
+        bad_amb.bounding = {"CAP_KILL"};
+        bad_amb.permitted = {"CAP_KILL"};
+        bad_amb.ambient = {"CAP_KILL"};
+        bool threw = false;
+        try {
+            catbox::validate_capability_sets(bad_amb);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CATBOX_EXPECT(threw);
+        CATBOX_EXPECT(expect_parse_oci_throws(
+            R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"capabilities":{"bounding":["CAP_KILL"],"permitted":["CAP_KILL"],"ambient":["CAP_KILL"]}}})"
+        ));
+    }
+}
+
+void test_cli_capabilities_flags() {
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--rootfs", "/tmp/r",
+            "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE", "--cap-add=cap_kill",
+            "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value());
+        if (res.config.has_value() && res.config->capabilities.has_value()) {
+            const std::vector<std::string> expected{"CAP_NET_BIND_SERVICE", "CAP_KILL"};
+            CATBOX_EXPECT(res.config->capabilities->bounding == expected);
+            CATBOX_EXPECT(res.config->capabilities->effective == expected);
+            CATBOX_EXPECT(res.config->capabilities->permitted == expected);
+        }
+    }
+
+    {
+        const std::filesystem::path bundle_dir =
+            std::filesystem::temp_directory_path() /
+            ("catbox_cap_bundle_" + std::to_string(static_cast<long>(::getpid())));
+        std::error_code ec;
+        std::filesystem::remove_all(bundle_dir, ec);
+        std::filesystem::create_directories(bundle_dir);
+        TempDirGuard dir_guard(bundle_dir);
+
+        const catbox::OciSpec spec = catbox::default_oci_spec();
+        catbox::save_oci_spec_file(bundle_dir / "config.json", spec, true);
+
+        const std::string bundle_str = bundle_dir.string();
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--bundle", bundle_str, "--cap-drop", "NET_BIND_SERVICE"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value());
+        if (res.config.has_value() && res.config->capabilities.has_value()) {
+            const std::vector<std::string> expected{"CAP_AUDIT_WRITE", "CAP_KILL"};
+            CATBOX_EXPECT(res.config->capabilities->bounding == expected);
+            CATBOX_EXPECT(res.config->capabilities->effective == expected);
+            CATBOX_EXPECT(res.config->capabilities->permitted == expected);
+        }
+    }
+
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cap-drop", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cap-drop"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cap-drop=", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cap-drop", "UNKNOWN_CAP", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cap-add", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cap-add"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cap-add=", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--cap-add", "BAD_CAP", "/bin/sh"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        CerrCapture capture;
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Error);
+        CATBOX_EXPECT(!res.config.has_value());
+        CATBOX_EXPECT(!capture.str().empty());
+    }
+}
+
 }
 
 int main() {
@@ -1631,6 +1832,8 @@ int main() {
     test_spec_cli_parsing_errors();
     test_oci_bundle_to_container_config();
     test_run_cli_bundle_parsing();
+    test_capabilities_parsing_and_resolution();
+    test_cli_capabilities_flags();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

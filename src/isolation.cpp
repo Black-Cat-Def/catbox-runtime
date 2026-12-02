@@ -3,6 +3,7 @@
 #endif
 
 #include "isolation.hpp"
+#include "capabilities.hpp"
 #include "cgroup.hpp"
 #include "sync.hpp"
 
@@ -23,6 +24,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -292,7 +294,8 @@ void setup_mount_namespace(const std::string& rootfs_path_str, bool readonly_roo
 
     std::error_code ec;
     std::filesystem::create_directories("/proc", ec);
-    if (ec && !std::filesystem::exists("/proc", ec)) {
+    std::error_code exists_ec;
+    if (ec && !std::filesystem::exists("/proc", exists_ec)) {
         throw std::runtime_error("create_directories(\"/proc\"): " + ec.message());
     }
 
@@ -304,7 +307,46 @@ void setup_mount_namespace(const std::string& rootfs_path_str, bool readonly_roo
     }
 
     if (readonly_rootfs) {
-        if (::mount(nullptr, "/", nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr) < 0) {
+        unsigned long preserved_flags = 0;
+        struct statvfs vfs_stat{};
+        if (::statvfs("/", &vfs_stat) == 0) {
+            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NOSUID)) != 0) {
+                preserved_flags |= static_cast<unsigned long>(MS_NOSUID);
+            }
+#ifdef ST_NODEV
+            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NODEV)) != 0) {
+                preserved_flags |= static_cast<unsigned long>(MS_NODEV);
+            }
+#endif
+#ifdef ST_NOEXEC
+            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NOEXEC)) != 0) {
+                preserved_flags |= static_cast<unsigned long>(MS_NOEXEC);
+            }
+#endif
+#ifdef ST_NOATIME
+            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NOATIME)) != 0) {
+                preserved_flags |= static_cast<unsigned long>(MS_NOATIME);
+            }
+#endif
+#ifdef ST_NODIRATIME
+            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NODIRATIME)) != 0) {
+                preserved_flags |= static_cast<unsigned long>(MS_NODIRATIME);
+            }
+#endif
+#ifdef ST_RELATIME
+            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_RELATIME)) != 0) {
+                preserved_flags |= static_cast<unsigned long>(MS_RELATIME);
+            }
+#endif
+        }
+
+        if (::mount(
+                nullptr,
+                "/",
+                nullptr,
+                static_cast<unsigned long>(MS_BIND | MS_REMOUNT | MS_RDONLY) | preserved_flags,
+                nullptr
+            ) < 0) {
             throw std::runtime_error(
                 "mount(\"/\", MS_BIND | MS_REMOUNT | MS_RDONLY): " +
                 std::string(std::strerror(errno))
@@ -473,6 +515,11 @@ int child_entrypoint(void* arg) {
         }
         close_extra_fds();
         sanitize_environment(ctx->config.env);
+
+        const OciCapabilities effective_caps = ctx->config.capabilities.has_value()
+            ? *ctx->config.capabilities
+            : default_oci_capabilities();
+        apply_capabilities(effective_caps, ctx->config.verbose);
 
         execute_command(ctx->config.command);
     } catch (const std::exception& e) {

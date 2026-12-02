@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "capabilities.hpp"
 #include "cgroup.hpp"
 #include "oci.hpp"
 #include <climits>
@@ -91,6 +92,33 @@ bool equals_ignore_case(std::string_view a, std::string_view b) {
     return true;
 }
 
+bool parse_cap_list_option(
+    const std::vector<std::string_view>& args,
+    std::size_t& index,
+    std::string_view flag,
+    std::string_view prefix,
+    std::vector<std::string>& out,
+    bool& matched_out
+) {
+    matched_out = false;
+    std::string_view value;
+    const OptionMatch match = parse_value_option(args, index, flag, prefix, value);
+    if (match == OptionMatch::MissingValue) {
+        return false;
+    }
+    if (match == OptionMatch::NoMatch) {
+        return true;
+    }
+    matched_out = true;
+    if (value.empty() || (!equals_ignore_case(value, "ALL") && !parse_capability_name(value).has_value())) {
+        std::cerr << "catbox: недопустимое имя capability '" << value
+                  << "' для флага " << flag << " (ожидается CAP_... или ALL)\n";
+        return false;
+    }
+    out.emplace_back(value);
+    return true;
+}
+
 }
 
 void print_help() {
@@ -118,6 +146,8 @@ void print_run_help() {
               << "  --memory <LIMIT>, --memory=<LIMIT>            Лимит оперативной памяти memory.max (например: 64M, 512MiB, 1G)\n"
               << "  --cpu <CORES>, --cpu=<CORES>                  Лимит процессорного времени cpu.max в ядрах (например: 0.5, 1, 2.5)\n"
               << "  --pids <COUNT>, --pids=<COUNT>                Максимальное число процессов/потоков pids.max (1..4194304)\n"
+              << "  --cap-drop <CAP|ALL>, --cap-drop=<CAP|ALL>    Удалить capability из контейнера (флаг можно повторять)\n"
+              << "  --cap-add <CAP|ALL>, --cap-add=<CAP|ALL>      Добавить capability в контейнер (флаг можно повторять)\n"
               << "  --verbose                                     Выводить диагностические сообщения рантайма в stderr\n"
               << "  --new-session                                 Создать новую сессию терминала (setsid) перед execvp\n"
               << "  --help, -h                                    Показать эту справку и выйти\n"
@@ -321,6 +351,8 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     std::optional<std::uint64_t> cli_memory;
     std::optional<CpuLimit> cli_cpu;
     std::optional<std::uint64_t> cli_pids;
+    std::vector<std::string> cap_drop_list;
+    std::vector<std::string> cap_add_list;
     std::vector<std::string> cli_command;
     std::size_t i = 2;
 
@@ -441,6 +473,21 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             continue;
         }
 
+        bool cap_matched = false;
+        if (!parse_cap_list_option(args, i, "--cap-drop", "--cap-drop=", cap_drop_list, cap_matched)) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (cap_matched) {
+            continue;
+        }
+
+        if (!parse_cap_list_option(args, i, "--cap-add", "--cap-add=", cap_add_list, cap_matched)) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (cap_matched) {
+            continue;
+        }
+
         if (arg == "--verbose") {
             config.verbose = true;
             ++i;
@@ -486,6 +533,11 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             if (!cli_command.empty()) {
                 bundle_config.command = std::move(cli_command);
             }
+            bundle_config.capabilities = resolve_capability_sets(
+                bundle_config.capabilities,
+                cap_drop_list,
+                cap_add_list
+            );
             bundle_config.verbose = config.verbose;
             bundle_config.new_session = config.new_session;
             return {ParseStatus::Ok, std::move(bundle_config)};
@@ -513,6 +565,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     config.memory_limit_bytes = cli_memory;
     config.cpu_limit = cli_cpu;
     config.pids_limit = cli_pids;
+    config.capabilities = resolve_capability_sets(std::nullopt, cap_drop_list, cap_add_list);
     config.command = std::move(cli_command);
 
     return {ParseStatus::Ok, std::move(config)};

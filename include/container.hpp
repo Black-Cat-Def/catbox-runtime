@@ -12,6 +12,14 @@ struct CpuLimit {
     std::uint64_t period_us = 100000U;
 };
 
+struct OciCapabilities {
+    std::vector<std::string> bounding;
+    std::vector<std::string> effective;
+    std::vector<std::string> inheritable;
+    std::vector<std::string> permitted;
+    std::vector<std::string> ambient;
+};
+
 struct ContainerConfig {
     std::string rootfs_path;
     std::string hostname = "catbox";
@@ -23,6 +31,7 @@ struct ContainerConfig {
     std::vector<std::string> env;
     std::string working_dir = "/";
     bool readonly_rootfs = false;
+    std::optional<OciCapabilities> capabilities;
     bool verbose = false;
     bool new_session = false;
 };

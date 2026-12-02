@@ -40,6 +40,7 @@ sequenceDiagram
     Container->>Container: chdir(rootfs) + pivot_root(".", ".") + umount2(".", MNT_DETACH) + chdir("/")
     Container->>Container: mount("proc", "/proc", "proc")
     Container->>Container: close_extra_fds() + sanitize_environment(clearenv)
+    Container->>Container: apply_capabilities (PR_CAPBSET_DROP + libcap + ambient)
     Container->>Container: execute_command (execvp целевого бинарника)
     Note over Container: Контейнер запущен (PID 1)
     
@@ -62,6 +63,7 @@ catbox/
 ├── .github/workflows/ci.yml   # GitHub Actions CI: сборка GCC/Clang (ASan/UBSan), CTest, smoke-тесты
 ├── CMakeLists.txt             # Конфигурация сборки CMake (C++17, catbox_core, строгие флаги)
 ├── include/
+│   ├── capabilities.hpp       # Разбор имён, валидация и сброс POSIX capabilities
 │   ├── cgroup.hpp             # Валидация ID и RAII-менеджер контрольных групп cgroups v2
 │   ├── cli.hpp                # Типы результата парсинга и интерфейс CLI
 │   ├── container.hpp          # Структура конфигурации ContainerConfig
@@ -69,6 +71,7 @@ catbox/
 │   ├── oci.hpp                # Структуры модели OCI Runtime Spec и сериализация config.json
 │   └── sync.hpp               # RAII-обертка над IPC-каналом синхронизации (pipe2)
 ├── src/
+│   ├── capabilities.cpp       # Применение capabilities через prctl(PR_CAPBSET_DROP) и libcap
 │   ├── cgroup.cpp             # Работа с cgroupfs v2 (statfs, mkdir, cgroup.procs, rmdir)
 │   ├── cli.cpp                # Разбор флагов CLI и валидация имени хоста / ID
 │   ├── isolation.cpp          # RAII-супервайзер, clone, pivot_root, очистка FD/env, execvp
@@ -123,6 +126,7 @@ catbox/
 * **Интеграция `nlohmann/json` и модель OCI Runtime Spec (`oci.hpp` / `oci.cpp`):** поиск системного пакета `nlohmann-json3-dev` с автоматическим fallback на `FetchContent` (`v3.11.3`, SHA-256), структуры `OciSpec`, генерация конфигурации по умолчанию (`default_oci_spec`), сериализация и строгий разбор/валидация `config.json` (`ociVersion`, `hostname`, `root`, `process`, `mounts`, `linux.namespaces`, `linux.resources`).
 * **Генерация шаблона спецификации (`catbox spec`):** создание стандартного `config.json` без прав `root` с поддержкой флагов `--bundle`/`-b`, `--output`/`-o`, `--rootfs`, `--hostname`, `--force`/`-f` и `--help`/`-h`, а также проверкой существования целевого файла и родительского каталога.
 * **Запуск из OCI Bundle (`catbox run --bundle`):** чтение `<PATH>/config.json`, разрешение относительного `root.path` от каталога bundle, применение `hostname`, `root.readonly`, `process.args`, `process.env`, `process.cwd`, `linux.cgroupsPath` и лимитов `linux.resources` (`memory`, `cpu`, `pids`) с возможностью переопределения отдельных параметров через CLI.
+* **Сброс POSIX capabilities (`libcap` + `prctl`):** безопасный профиль из 11 возможностей по умолчанию (без `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_PTRACE` и др.), очистка bounding set (`PR_CAPBSET_DROP`) и `CapAmb` (`PR_CAP_AMBIENT_CLEAR_ALL`), применение `CapPrm`/`CapEff`/`CapInh` через `libcap`, проверка инвариантов ядра и настройка через `process.capabilities` или флаги `--cap-drop` / `--cap-add`.
 
 ---
 
@@ -184,6 +188,9 @@ sudo catbox run --id mybox --memory 64M --cpu 0.5 --pids 64 --rootfs .rootfs/bus
 # Запуск контейнера напрямую из каталога OCI bundle (команда, лимиты и rootfs берутся из config.json)
 sudo catbox run --bundle ./my-bundle
 
+# Запуск без прав root-возможностей или с точечным добавлением CAP_NET_BIND_SERVICE
+sudo catbox run --cap-drop ALL --cap-add CAP_NET_BIND_SERVICE --rootfs .rootfs/busybox /bin/sh
+
 # С диагностикой рантайма в stderr и разделителем '--' перед командой
 sudo catbox run --verbose --rootfs .rootfs/busybox --hostname=mybox -- /bin/sh -c "hostname && cat /proc/1/cgroup"
 
@@ -238,7 +245,7 @@ drwxr-xr-x    2 root     root          4096 sys
   - [x] Интеграция легковесного JSON-парсера (`nlohmann/json`).
   - [x] Команда `catbox spec` для генерации стандартного шаблона спецификации `config.json`.
   - [x] Поддержка запуска из OCI Bundle (`catbox run --bundle <PATH>`).
-  - [ ] Сброс опасных POSIX capabilities (`libcap`).
+  - [x] Сброс опасных POSIX capabilities (`libcap`).
   - [ ] Запрет повышения привилегий через `prctl(PR_SET_NO_NEW_PRIVS)`.
   - [ ] Безопасное монтирование узлов `/dev` (`null`, `zero`, `urandom`).
 

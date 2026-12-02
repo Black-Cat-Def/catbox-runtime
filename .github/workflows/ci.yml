@@ -239,3 +239,16 @@ jobs:
             exit 1
           fi
           rm -rf "${BUNDLE_DIR}"
+
+          if sudo ./build/catbox run --rootfs .rootfs/busybox /bin/hostname hacked 2>/dev/null; then
+            echo "Expected sethostname inside container to fail without CAP_SYS_ADMIN"
+            exit 1
+          fi
+
+          CAP_STATUS="$(sudo ./build/catbox run --rootfs .rootfs/busybox --cap-drop ALL /bin/sh -c 'grep -E "^Cap(Prm|Eff|Bnd):" /proc/1/status')"
+          printf '%s\n' "${CAP_STATUS}" | grep -q '^CapPrm:[[:space:]]*0000000000000000$'
+          printf '%s\n' "${CAP_STATUS}" | grep -q '^CapEff:[[:space:]]*0000000000000000$'
+          printf '%s\n' "${CAP_STATUS}" | grep -q '^CapBnd:[[:space:]]*0000000000000000$'
+
+          CAP_HOST="$(sudo ./build/catbox run --rootfs .rootfs/busybox --cap-drop ALL --cap-add SYS_ADMIN /bin/sh -c 'hostname cap-ok && hostname')"
+          test "${CAP_HOST}" = "cap-ok"

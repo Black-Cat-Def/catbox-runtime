@@ -17,14 +17,6 @@ struct OciUser {
     std::uint32_t gid = 0;
 };
 
-struct OciCapabilities {
-    std::vector<std::string> bounding;
-    std::vector<std::string> effective;
-    std::vector<std::string> inheritable;
-    std::vector<std::string> permitted;
-    std::vector<std::string> ambient;
-};
-
 struct OciProcess {
     bool terminal = false;
     OciUser user;

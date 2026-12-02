@@ -18,6 +18,7 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(catbox_core STATIC
+    src/capabilities.cpp
     src/cli.cpp
     src/cgroup.cpp
     src/oci.cpp

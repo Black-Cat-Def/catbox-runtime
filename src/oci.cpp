@@ -1,4 +1,5 @@
 #include "oci.hpp"
+#include "capabilities.hpp"
 #include "cgroup.hpp"
 #include "cli.hpp"
 
@@ -67,11 +68,6 @@ bool is_valid_env_entry(std::string_view entry) {
     return eq_pos != std::string_view::npos && eq_pos > 0;
 }
 
-bool is_valid_capability_name(std::string_view cap) {
-    constexpr std::string_view kPrefix = "CAP_";
-    return cap.size() > kPrefix.size() && cap.substr(0, kPrefix.size()) == kPrefix;
-}
-
 bool is_valid_linux_namespace_type(std::string_view ns_type) {
     return ns_type == "pid" ||
            ns_type == "network" ||
@@ -81,17 +77,6 @@ bool is_valid_linux_namespace_type(std::string_view ns_type) {
            ns_type == "user" ||
            ns_type == "cgroup" ||
            ns_type == "time";
-}
-
-void validate_capability_list(const std::vector<std::string>& caps, std::string_view list_name) {
-    for (const std::string& cap : caps) {
-        if (!is_valid_capability_name(cap)) {
-            throw std::runtime_error(
-                "catbox: недопустимое имя capability '" + cap +
-                "' в process.capabilities." + std::string(list_name)
-            );
-        }
-    }
 }
 
 void validate_oci_spec(const OciSpec& spec) {
@@ -137,12 +122,7 @@ void validate_oci_spec(const OciSpec& spec) {
     }
 
     if (spec.process.capabilities.has_value()) {
-        const OciCapabilities& caps = *spec.process.capabilities;
-        validate_capability_list(caps.bounding, "bounding");
-        validate_capability_list(caps.effective, "effective");
-        validate_capability_list(caps.inheritable, "inheritable");
-        validate_capability_list(caps.permitted, "permitted");
-        validate_capability_list(caps.ambient, "ambient");
+        validate_capability_sets(*spec.process.capabilities);
     }
 
     for (const OciMount& mount_entry : spec.mounts) {
@@ -852,6 +832,9 @@ ContainerConfig container_config_from_oci_spec(const OciSpec& spec, const std::f
     config.env = spec.process.env;
     config.working_dir = spec.process.cwd;
     config.readonly_rootfs = spec.root.readonly;
+    config.capabilities = spec.process.capabilities.has_value()
+        ? spec.process.capabilities
+        : default_oci_capabilities();
     config.container_id = extract_container_id_from_cgroups_path(spec.linux_config.cgroups_path);
 
     if (spec.linux_config.resources.has_value()) {
