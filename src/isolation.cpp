@@ -208,12 +208,17 @@ public:
     }
 
     ~ScopedParentSignals() {
+        restore();
+    }
+
+    void restore() noexcept {
+        g_child_pid = -1;
+        g_term_signals = 0;
         for (std::size_t i = count_; i > 0; --i) {
             const SavedSignal& entry = entries_[i - 1];
             ::sigaction(entry.sig, &entry.old_act, nullptr);
         }
-        g_child_pid = -1;
-        g_term_signals = 0;
+        count_ = 0;
     }
 
     ScopedParentSignals(const ScopedParentSignals&) = delete;
@@ -234,13 +239,7 @@ private:
         struct sigaction old_act{};
         if (::sigaction(sig, &new_act, &old_act) < 0) {
             const int saved_errno = errno;
-            for (std::size_t i = count_; i > 0; --i) {
-                const SavedSignal& entry = entries_[i - 1];
-                ::sigaction(entry.sig, &entry.old_act, nullptr);
-            }
-            count_ = 0;
-            g_child_pid = -1;
-            g_term_signals = 0;
+            restore();
             throw std::runtime_error(
                 "sigaction(): " + std::string(std::strerror(saved_errno))
             );
@@ -627,6 +626,43 @@ int child_entrypoint(void* arg) {
     return 1;
 }
 
+void log_collected_metrics(const CgroupMetrics& metrics) {
+    std::cerr << "catbox [info]: метрики cgroup v2:";
+    if (metrics.cpu.has_value()) {
+        if (metrics.cpu->usage_usec.has_value()) {
+            std::cerr << " cpu.usage_usec=" << *metrics.cpu->usage_usec;
+        }
+        if (metrics.cpu->user_usec.has_value()) {
+            std::cerr << " cpu.user_usec=" << *metrics.cpu->user_usec;
+        }
+        if (metrics.cpu->system_usec.has_value()) {
+            std::cerr << " cpu.system_usec=" << *metrics.cpu->system_usec;
+        }
+        if (metrics.cpu->nr_periods.has_value()) {
+            std::cerr << " cpu.nr_periods=" << *metrics.cpu->nr_periods;
+        }
+        if (metrics.cpu->nr_throttled.has_value()) {
+            std::cerr << " cpu.nr_throttled=" << *metrics.cpu->nr_throttled;
+        }
+        if (metrics.cpu->throttled_usec.has_value()) {
+            std::cerr << " cpu.throttled_usec=" << *metrics.cpu->throttled_usec;
+        }
+    }
+    if (metrics.memory_current_bytes.has_value()) {
+        std::cerr << " memory.current=" << *metrics.memory_current_bytes;
+    }
+    if (metrics.memory_peak_bytes.has_value()) {
+        std::cerr << " memory.peak=" << *metrics.memory_peak_bytes;
+    }
+    if (metrics.pids_current.has_value()) {
+        std::cerr << " pids.current=" << *metrics.pids_current;
+    }
+    if (metrics.pids_peak.has_value()) {
+        std::cerr << " pids.peak=" << *metrics.pids_peak;
+    }
+    std::cerr << "\n";
+}
+
 }
 
 std::vector<DeviceNodeSpec> default_dev_nodes() {
@@ -651,7 +687,11 @@ void apply_no_new_privileges(bool verbose) {
     }
 }
 
-int spawn_container_process(const ContainerConfig& config) {
+int spawn_container_process(const ContainerConfig& config, CgroupMetrics* metrics_out) {
+    if (metrics_out != nullptr) {
+        *metrics_out = CgroupMetrics{};
+    }
+
     std::error_code ec;
     if (!std::filesystem::exists(config.rootfs_path, ec)) {
         throw std::runtime_error("путь rootfs не существует: " + config.rootfs_path);
@@ -723,7 +763,27 @@ int spawn_container_process(const ContainerConfig& config) {
     sync_pipe.notify_proceed();
     sync_pipe.close_write();
 
-    return child.wait();
+    const int exit_code = child.wait();
+    signal_guard.restore();
+
+    if (metrics_out != nullptr || resolved_config.verbose) {
+        try {
+            const CgroupMetrics metrics = cgroup->collect_metrics();
+            if (metrics_out != nullptr) {
+                *metrics_out = metrics;
+            }
+            if (resolved_config.verbose && metrics.has_any()) {
+                log_collected_metrics(metrics);
+            }
+        } catch (const std::exception& e) {
+            if (resolved_config.verbose) {
+                std::cerr << "catbox [warn]: не удалось собрать метрики cgroup v2: "
+                          << e.what() << "\n";
+            }
+        }
+    }
+
+    return exit_code;
 }
 
 }

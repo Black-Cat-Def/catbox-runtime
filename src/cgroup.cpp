@@ -483,6 +483,13 @@ CgroupControllerStatus CgroupManager::controller_status() const noexcept {
     return status;
 }
 
+CgroupMetrics CgroupManager::collect_metrics() const {
+    if (!active_) {
+        throw std::runtime_error("контрольная группа cgroup v2 не инициализирована");
+    }
+    return collect_cgroup_metrics(cgroup_dir_, verbose_);
+}
+
 const std::filesystem::path& CgroupManager::path() const noexcept {
     return cgroup_dir_;
 }

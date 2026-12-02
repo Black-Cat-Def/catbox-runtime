@@ -311,3 +311,23 @@ jobs:
           EOF
           sudo ./build/catbox run --bundle "${DEV_RO_DIR}"
           rm -rf "${DEV_RO_DIR}"
+
+          METRICS_ERR="${RUNNER_TEMP}/metrics.log"
+          sudo ./build/catbox run --verbose --id ci-metrics-test --memory 64M --cpu 0.5 --pids 32 --rootfs .rootfs/busybox /bin/sh -c 'i=0; while [ "$i" -lt 4000 ]; do i=$((i + 1)); done' 2>"${METRICS_ERR}"
+          grep -q 'метрики cgroup v2:' "${METRICS_ERR}"
+          grep -Eq 'cpu\.usage_usec=[1-9][0-9]*' "${METRICS_ERR}"
+          grep -Eq 'cpu\.user_usec=[0-9]+' "${METRICS_ERR}"
+          grep -Eq 'cpu\.system_usec=[0-9]+' "${METRICS_ERR}"
+          grep -Eq 'cpu\.nr_periods=[0-9]+' "${METRICS_ERR}"
+          grep -Eq 'memory\.current=[0-9]+' "${METRICS_ERR}"
+          grep -Eq 'memory\.peak=[1-9][0-9]*' "${METRICS_ERR}"
+          grep -Eq 'pids\.current=[0-9]+' "${METRICS_ERR}"
+          test ! -d /sys/fs/cgroup/catbox/ci-metrics-test
+          rm -f "${METRICS_ERR}"
+
+          QUIET_ERR="$(sudo ./build/catbox run --id ci-metrics-quiet --rootfs .rootfs/busybox /bin/true 2>&1 >/dev/null)"
+          if printf '%s\n' "${QUIET_ERR}" | grep -q 'метрики cgroup v2:'; then
+            echo "Unexpected verbose metrics output in non-verbose mode"
+            exit 1
+          fi
+          test ! -d /sys/fs/cgroup/catbox/ci-metrics-quiet

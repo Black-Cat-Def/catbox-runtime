@@ -1,6 +1,7 @@
 #pragma once
 
 #include "container.hpp"
+#include "telemetry.hpp"
 #include <vector>
 
 namespace catbox {
@@ -14,6 +15,6 @@ struct DeviceNodeSpec {
 
 std::vector<DeviceNodeSpec> default_dev_nodes();
 void apply_no_new_privileges(bool verbose = false);
-int spawn_container_process(const ContainerConfig& config);
+int spawn_container_process(const ContainerConfig& config, CgroupMetrics* metrics_out = nullptr);
 
 }

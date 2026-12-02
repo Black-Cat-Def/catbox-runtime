@@ -4,6 +4,7 @@
 #include "isolation.hpp"
 #include "oci.hpp"
 #include "sync.hpp"
+#include "telemetry.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -867,13 +869,16 @@ void test_spawn_validation() {
         catbox::ContainerConfig cfg;
         cfg.rootfs_path = "/nonexistent/catbox/rootfs/path_for_test";
         cfg.command = {"/bin/true"};
+        catbox::CgroupMetrics stale_metrics;
+        stale_metrics.memory_current_bytes = std::uint64_t{4096};
         bool threw = false;
         try {
-            (void)catbox::spawn_container_process(cfg);
+            (void)catbox::spawn_container_process(cfg, &stale_metrics);
         } catch (const std::runtime_error&) {
             threw = true;
         }
         CATBOX_EXPECT(threw);
+        CATBOX_EXPECT(!stale_metrics.has_any());
     }
 
     {
@@ -1967,6 +1972,378 @@ void test_cli_no_new_privileges_flags() {
     }
 }
 
+void test_telemetry_uint64_parsing() {
+    {
+        const auto parsed = catbox::parse_cgroup_uint64("0");
+        CATBOX_EXPECT(parsed.has_value() && *parsed == std::uint64_t{0});
+    }
+    {
+        const auto parsed = catbox::parse_cgroup_uint64("0\n");
+        CATBOX_EXPECT(parsed.has_value() && *parsed == std::uint64_t{0});
+    }
+    {
+        const auto parsed = catbox::parse_cgroup_uint64("4096\n");
+        CATBOX_EXPECT(parsed.has_value() && *parsed == std::uint64_t{4096});
+    }
+    {
+        const auto parsed = catbox::parse_cgroup_uint64("  \t 123456789 \r\n");
+        CATBOX_EXPECT(parsed.has_value() && *parsed == std::uint64_t{123456789});
+    }
+    {
+        const auto parsed = catbox::parse_cgroup_uint64("18446744073709551615");
+        CATBOX_EXPECT(parsed.has_value() && *parsed == std::uint64_t{18446744073709551615ULL});
+    }
+
+    const std::string_view invalid_cases[] = {
+        "",
+        "   \n\t\r  ",
+        "-1",
+        "+1",
+        "max\n",
+        "123abc",
+        "12 34",
+        "0x10",
+        "18446744073709551616",
+        "99999999999999999999999999"
+    };
+
+    for (const std::string_view raw : invalid_cases) {
+        CATBOX_EXPECT(!catbox::parse_cgroup_uint64(raw).has_value());
+    }
+}
+
+void test_telemetry_cpu_stat_parsing() {
+    {
+        const auto parsed = catbox::parse_cpu_stat(
+            "usage_usec 12345\n"
+            "user_usec 8000\n"
+            "system_usec 4345\n"
+        );
+        CATBOX_EXPECT(parsed.has_value());
+        CATBOX_EXPECT(parsed->has_any());
+        CATBOX_EXPECT(parsed->usage_usec.has_value() && *parsed->usage_usec == std::uint64_t{12345});
+        CATBOX_EXPECT(parsed->user_usec.has_value() && *parsed->user_usec == std::uint64_t{8000});
+        CATBOX_EXPECT(parsed->system_usec.has_value() && *parsed->system_usec == std::uint64_t{4345});
+        CATBOX_EXPECT(!parsed->nr_periods.has_value());
+        CATBOX_EXPECT(!parsed->nr_throttled.has_value());
+        CATBOX_EXPECT(!parsed->throttled_usec.has_value());
+    }
+
+    {
+        const auto parsed = catbox::parse_cpu_stat(
+            "\r\n"
+            "  usage_usec\t987654\r\n"
+            "user_usec 500000\n"
+            "system_usec 487654\n"
+            "core_sched.force_idle_usec 12\n"
+            "nr_periods 42\n"
+            "nr_throttled 7\n"
+            "throttled_usec 25000\n"
+            "nr_bursts 3\n"
+            "burst_usec 100\n"
+        );
+        CATBOX_EXPECT(parsed.has_value());
+        CATBOX_EXPECT(parsed->has_any());
+        CATBOX_EXPECT(parsed->usage_usec.has_value() && *parsed->usage_usec == std::uint64_t{987654});
+        CATBOX_EXPECT(parsed->user_usec.has_value() && *parsed->user_usec == std::uint64_t{500000});
+        CATBOX_EXPECT(parsed->system_usec.has_value() && *parsed->system_usec == std::uint64_t{487654});
+        CATBOX_EXPECT(parsed->nr_periods.has_value() && *parsed->nr_periods == std::uint64_t{42});
+        CATBOX_EXPECT(parsed->nr_throttled.has_value() && *parsed->nr_throttled == std::uint64_t{7});
+        CATBOX_EXPECT(parsed->throttled_usec.has_value() && *parsed->throttled_usec == std::uint64_t{25000});
+    }
+
+    {
+        const auto parsed = catbox::parse_cpu_stat("usage_usec 0");
+        CATBOX_EXPECT(parsed.has_value());
+        CATBOX_EXPECT(parsed->has_any());
+        CATBOX_EXPECT(parsed->usage_usec.has_value() && *parsed->usage_usec == std::uint64_t{0});
+    }
+
+    const std::string_view malformed_cases[] = {
+        "",
+        "   \n\t  \n",
+        "unknown_metric 10\n",
+        "usage_usec\n",
+        "usage_usec 10 extra\n",
+        "usage_usec -1\n",
+        "usage_usec abc\n",
+        "usage_usec 18446744073709551616\n",
+        "usage_usec 10\nusage_usec 20\n",
+        "usage_usec 10\nbad_line\n",
+        "1bad_key 10\nusage_usec 10\n",
+        std::string_view("usage_usec 10\0extra\n", 20),
+        std::string_view("bad\0key 10\nusage_usec 10\n", 25)
+    };
+
+    for (const std::string_view raw : malformed_cases) {
+        CATBOX_EXPECT(!catbox::parse_cpu_stat(raw).has_value());
+    }
+}
+
+void test_telemetry_collect_cgroup_metrics() {
+    {
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() /
+            ("catbox_metrics_full_" + std::to_string(static_cast<long>(::getpid())));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        TempDirGuard dir_guard(dir);
+
+        {
+            std::ofstream out(dir / "cpu.stat");
+            out << "usage_usec 54321\n"
+                << "user_usec 30000\n"
+                << "system_usec 24321\n"
+                << "nr_periods 10\n"
+                << "nr_throttled 2\n"
+                << "throttled_usec 5000\n";
+        }
+        {
+            std::ofstream out(dir / "memory.current");
+            out << "1048576\n";
+        }
+        {
+            std::ofstream out(dir / "memory.peak");
+            out << "2097152\n";
+        }
+        {
+            std::ofstream out(dir / "pids.current");
+            out << "4\n";
+        }
+        {
+            std::ofstream out(dir / "pids.peak");
+            out << "9\n";
+        }
+
+        const catbox::CgroupMetrics metrics = catbox::collect_cgroup_metrics(dir, false);
+        CATBOX_EXPECT(metrics.has_any());
+        CATBOX_EXPECT(metrics.cpu.has_value());
+        CATBOX_EXPECT(metrics.cpu->usage_usec.has_value() && *metrics.cpu->usage_usec == std::uint64_t{54321});
+        CATBOX_EXPECT(metrics.cpu->user_usec.has_value() && *metrics.cpu->user_usec == std::uint64_t{30000});
+        CATBOX_EXPECT(metrics.cpu->system_usec.has_value() && *metrics.cpu->system_usec == std::uint64_t{24321});
+        CATBOX_EXPECT(metrics.cpu->nr_periods.has_value() && *metrics.cpu->nr_periods == std::uint64_t{10});
+        CATBOX_EXPECT(metrics.cpu->nr_throttled.has_value() && *metrics.cpu->nr_throttled == std::uint64_t{2});
+        CATBOX_EXPECT(metrics.cpu->throttled_usec.has_value() && *metrics.cpu->throttled_usec == std::uint64_t{5000});
+        CATBOX_EXPECT(metrics.memory_current_bytes.has_value() && *metrics.memory_current_bytes == std::uint64_t{1048576});
+        CATBOX_EXPECT(metrics.memory_peak_bytes.has_value() && *metrics.memory_peak_bytes == std::uint64_t{2097152});
+        CATBOX_EXPECT(metrics.pids_current.has_value() && *metrics.pids_current == std::uint64_t{4});
+        CATBOX_EXPECT(metrics.pids_peak.has_value() && *metrics.pids_peak == std::uint64_t{9});
+    }
+
+    {
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() /
+            ("catbox_metrics_partial_" + std::to_string(static_cast<long>(::getpid())));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        TempDirGuard dir_guard(dir);
+
+        {
+            std::ofstream out(dir / "cpu.stat");
+            out << "usage_usec 100\nuser_usec 60\nsystem_usec 40\n";
+        }
+        {
+            std::ofstream out(dir / "memory.current");
+            out << "4096\n";
+        }
+        {
+            std::ofstream out(dir / "pids.current");
+            out << "1\n";
+        }
+
+        CerrCapture capture;
+        const catbox::CgroupMetrics metrics = catbox::collect_cgroup_metrics(dir, true);
+        CATBOX_EXPECT(capture.str().empty());
+        CATBOX_EXPECT(metrics.has_any());
+        CATBOX_EXPECT(metrics.cpu.has_value() && metrics.cpu->usage_usec.has_value() && *metrics.cpu->usage_usec == std::uint64_t{100});
+        CATBOX_EXPECT(metrics.memory_current_bytes.has_value() && *metrics.memory_current_bytes == std::uint64_t{4096});
+        CATBOX_EXPECT(!metrics.memory_peak_bytes.has_value());
+        CATBOX_EXPECT(metrics.pids_current.has_value() && *metrics.pids_current == std::uint64_t{1});
+        CATBOX_EXPECT(!metrics.pids_peak.has_value());
+    }
+
+    {
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() /
+            ("catbox_metrics_bad_" + std::to_string(static_cast<long>(::getpid())));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        TempDirGuard dir_guard(dir);
+
+        {
+            std::ofstream out(dir / "cpu.stat");
+            out << "broken_line_without_value\n";
+        }
+        {
+            std::ofstream out(dir / "memory.current");
+            out << "not_a_number\n";
+        }
+        {
+            std::ofstream out(dir / "pids.current");
+            out << "3\n";
+        }
+
+        CerrCapture capture;
+        const catbox::CgroupMetrics metrics = catbox::collect_cgroup_metrics(dir, true);
+        CATBOX_EXPECT(!capture.str().empty());
+        CATBOX_EXPECT(metrics.has_any());
+        CATBOX_EXPECT(!metrics.cpu.has_value());
+        CATBOX_EXPECT(!metrics.memory_current_bytes.has_value());
+        CATBOX_EXPECT(metrics.pids_current.has_value() && *metrics.pids_current == std::uint64_t{3});
+    }
+
+    {
+        const catbox::CgroupMetrics empty_path_metrics = catbox::collect_cgroup_metrics(std::filesystem::path{}, false);
+        CATBOX_EXPECT(!empty_path_metrics.has_any());
+
+        const std::filesystem::path missing_dir =
+            std::filesystem::temp_directory_path() /
+            ("catbox_metrics_missing_" + std::to_string(static_cast<long>(::getpid())));
+        CerrCapture capture;
+        const catbox::CgroupMetrics missing_metrics = catbox::collect_cgroup_metrics(missing_dir, true);
+        CATBOX_EXPECT(capture.str().empty());
+        CATBOX_EXPECT(!missing_metrics.has_any());
+    }
+
+    {
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() /
+            ("catbox_metrics_special_" + std::to_string(static_cast<long>(::getpid())));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir / "pids.current");
+        TempDirGuard dir_guard(dir);
+
+        {
+            CerrCapture capture;
+            const catbox::CgroupMetrics metrics = catbox::collect_cgroup_metrics(dir, true);
+            CATBOX_EXPECT(!metrics.pids_current.has_value());
+            CATBOX_EXPECT(capture.str().find("pids.current") != std::string::npos);
+        }
+        std::filesystem::remove(dir / "pids.current", ec);
+
+        const std::filesystem::path mem_path = dir / "memory.current";
+        if (::mkfifo(mem_path.c_str(), 0600) == 0) {
+            CerrCapture capture;
+            const catbox::CgroupMetrics metrics = catbox::collect_cgroup_metrics(dir, true);
+            CATBOX_EXPECT(!metrics.memory_current_bytes.has_value());
+            CATBOX_EXPECT(capture.str().find("memory.current") != std::string::npos);
+            std::filesystem::remove(mem_path, ec);
+        }
+
+        {
+            std::ofstream out(mem_path, std::ios::binary);
+            out << std::string(1024U * 1024U + 16U, '1');
+        }
+        {
+            CerrCapture capture;
+            const catbox::CgroupMetrics metrics = catbox::collect_cgroup_metrics(dir, true);
+            CATBOX_EXPECT(!metrics.memory_current_bytes.has_value());
+            CATBOX_EXPECT(capture.str().find("memory.current") != std::string::npos);
+        }
+        std::filesystem::remove(mem_path, ec);
+    }
+
+    {
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() /
+            ("catbox_metrics_symlink_" + std::to_string(static_cast<long>(::getpid())));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        TempDirGuard dir_guard(dir);
+
+        const std::filesystem::path target_file = dir / "target.txt";
+        {
+            std::ofstream out(target_file);
+            out << "4096\n";
+        }
+
+        std::error_code sym_ec;
+        std::filesystem::create_symlink(target_file, dir / "memory.current", sym_ec);
+        if (!sym_ec) {
+            CerrCapture capture;
+            const catbox::CgroupMetrics metrics = catbox::collect_cgroup_metrics(dir, true);
+            CATBOX_EXPECT(!metrics.memory_current_bytes.has_value());
+            CATBOX_EXPECT(!capture.str().empty());
+        }
+    }
+}
+
+void test_cgroup_manager_collect_metrics() {
+    const std::filesystem::path tmp_root =
+        std::filesystem::temp_directory_path() /
+        ("catbox_cg_metrics_test_" + std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    std::filesystem::create_directories(tmp_root / "catbox");
+    TempDirGuard dir_guard(tmp_root);
+
+    {
+        std::ofstream out(tmp_root / "catbox" / "cgroup.controllers");
+        out << "cpu memory pids\n";
+    }
+    {
+        std::ofstream out(tmp_root / "catbox" / "cgroup.subtree_control");
+        out << "cpu memory pids\n";
+    }
+
+    const std::filesystem::path leaf_dir = tmp_root / "catbox" / "metrics-box";
+    {
+        catbox::CgroupManager cg("metrics-box", false, tmp_root, false);
+        {
+            std::ofstream out(cg.path() / "cpu.stat");
+            out << "usage_usec 2500\nuser_usec 1500\nsystem_usec 1000\n";
+        }
+        {
+            std::ofstream out(cg.path() / "memory.current");
+            out << "65536\n";
+        }
+        {
+            std::ofstream out(cg.path() / "memory.peak");
+            out << "131072\n";
+        }
+        {
+            std::ofstream out(cg.path() / "pids.current");
+            out << "2\n";
+        }
+        {
+            std::ofstream out(cg.path() / "pids.peak");
+            out << "5\n";
+        }
+
+        const catbox::CgroupMetrics metrics = cg.collect_metrics();
+        CATBOX_EXPECT(metrics.has_any());
+        CATBOX_EXPECT(metrics.cpu.has_value() && metrics.cpu->usage_usec.has_value() && *metrics.cpu->usage_usec == std::uint64_t{2500});
+        CATBOX_EXPECT(metrics.cpu.has_value() && metrics.cpu->user_usec.has_value() && *metrics.cpu->user_usec == std::uint64_t{1500});
+        CATBOX_EXPECT(metrics.cpu.has_value() && metrics.cpu->system_usec.has_value() && *metrics.cpu->system_usec == std::uint64_t{1000});
+        CATBOX_EXPECT(metrics.memory_current_bytes.has_value() && *metrics.memory_current_bytes == std::uint64_t{65536});
+        CATBOX_EXPECT(metrics.memory_peak_bytes.has_value() && *metrics.memory_peak_bytes == std::uint64_t{131072});
+        CATBOX_EXPECT(metrics.pids_current.has_value() && *metrics.pids_current == std::uint64_t{2});
+        CATBOX_EXPECT(metrics.pids_peak.has_value() && *metrics.pids_peak == std::uint64_t{5});
+
+        std::filesystem::remove(cg.path() / "cpu.stat", ec);
+        std::filesystem::remove(cg.path() / "memory.current", ec);
+        std::filesystem::remove(cg.path() / "memory.peak", ec);
+        std::filesystem::remove(cg.path() / "pids.current", ec);
+        std::filesystem::remove(cg.path() / "pids.peak", ec);
+
+        catbox::CgroupManager moved_cg(std::move(cg));
+        bool threw_inactive = false;
+        try {
+            (void)cg.collect_metrics();
+        } catch (const std::runtime_error&) {
+            threw_inactive = true;
+        }
+        CATBOX_EXPECT(threw_inactive);
+    }
+
+    CATBOX_EXPECT(!std::filesystem::exists(leaf_dir));
+}
+
 }
 
 int main() {
@@ -1984,6 +2361,10 @@ int main() {
     test_cgroup_memory_limit();
     test_cgroup_cpu_limit();
     test_cgroup_pids_limit();
+    test_telemetry_uint64_parsing();
+    test_telemetry_cpu_stat_parsing();
+    test_telemetry_collect_cgroup_metrics();
+    test_cgroup_manager_collect_metrics();
     test_spawn_validation();
     test_no_new_privileges_syscall();
     test_default_dev_nodes();

@@ -1,6 +1,6 @@
 # catbox
 
-Легковесный контейнерный рантайм на C++17 для Linux, реализующий изоляцию процессов и файловой системы на базе механизмов ядра (Namespaces, `pivot_root`, изолированный `/dev`), управление жизненным циклом контрольных групп cgroups v2 (`memory.max`, `cpu.max`, `pids.max`), поддержку спецификации OCI (`config.json`, `catbox spec`, `--bundle`), сброс POSIX capabilities и `PR_SET_NO_NEW_PRIVS`. В следующем этапе дорожной карты проект расширяется сбором телеметрии и бенчмарками.
+Легковесный контейнерный рантайм на C++17 для Linux, реализующий изоляцию процессов и файловой системы на базе механизмов ядра (Namespaces, `pivot_root`, изолированный `/dev`), управление жизненным циклом и сбор телеметрии контрольных групп cgroups v2 (`memory.*`, `cpu.*`, `pids.*`), поддержку спецификации OCI (`config.json`, `catbox spec`, `--bundle`), сброс POSIX capabilities и `PR_SET_NO_NEW_PRIVS`. В текущем этапе добавляются вывод статистики после завершения контейнера, стресс-тестирование и бенчмарки.
 
 Проект исследует и реализует низкоуровневые примитивы операционной системы Linux, лежащие в основе промышленных OCI-рантаймов (`runc`, `crun`), без использования сторонних демонов (демонических прослоек вроде `dockerd`).
 
@@ -50,6 +50,7 @@ sequenceDiagram
     
     Container-->>Supervisor: exit(code)
     deactivate Container
+    Supervisor->>Cgroup: Сбор метрик ресурсов (cpu.stat, memory.*, pids.*)
     Supervisor->>Cgroup: RAII rmdir(/sys/fs/cgroup/catbox/<id>)
     Supervisor->>Supervisor: RAII-очистка стека/сигналов и возврат кода выхода
     Supervisor-->>User: Завершение работы
@@ -71,7 +72,8 @@ catbox/
 │   ├── container.hpp          # Структура конфигурации ContainerConfig
 │   ├── isolation.hpp          # Интерфейс изоляции и порождения процессов
 │   ├── oci.hpp                # Структуры модели OCI Runtime Spec и сериализация config.json
-│   └── sync.hpp               # RAII-обертка над IPC-каналом синхронизации (pipe2)
+│   ├── sync.hpp               # RAII-обертка над IPC-каналом синхронизации (pipe2)
+│   └── telemetry.hpp          # Типы и парсеры метрик ресурсов из cgroupfs v2
 ├── src/
 │   ├── capabilities.cpp       # Применение capabilities через prctl(PR_CAPBSET_DROP) и libcap
 │   ├── cgroup.cpp             # Работа с cgroupfs v2 (statfs, mkdir, cgroup.procs, rmdir)
@@ -79,9 +81,10 @@ catbox/
 │   ├── isolation.cpp          # RAII-супервайзер, clone, pivot_root, очистка FD/env, execvp
 │   ├── main.cpp               # Точка входа в утилиту
 │   ├── oci.cpp                # Шаблон по умолчанию, парсинг и валидация OCI config.json
-│   └── sync.cpp               # Реализация SyncPipe с обработкой EINTR и errno
+│   ├── sync.cpp               # Реализация SyncPipe с обработкой EINTR и errno
+│   └── telemetry.cpp          # Сбор и валидация метрик cpu.stat, memory.*, pids.*
 ├── tests/
-│   └── catbox_tests.cpp       # Модульные тесты (CLI, ID/hostname, SyncPipe, CgroupManager, rootfs)
+│   └── catbox_tests.cpp       # Модульные тесты (CLI, SyncPipe, CgroupManager, OCI, capabilities, телеметрия)
 └── scripts/
     └── fetch_rootfs.sh        # Загрузка и SHA-256 проверка минимального rootfs (BusyBox)
 ```
@@ -131,6 +134,10 @@ catbox/
 * **Сброс POSIX capabilities (`libcap` + `prctl`):** безопасный профиль из 11 возможностей по умолчанию (без `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_PTRACE` и др.), очистка bounding set (`PR_CAPBSET_DROP`) и `CapAmb` (`PR_CAP_AMBIENT_CLEAR_ALL`), применение `CapPrm`/`CapEff`/`CapInh` через `libcap`, проверка инвариантов ядра и настройка через `process.capabilities` или флаги `--cap-drop` / `--cap-add`.
 * **Запрет повышения привилегий (`PR_SET_NO_NEW_PRIVS`):** необратимая блокировка получения новых привилегий при `execve` через `prctl(PR_SET_NO_NEW_PRIVS, 1)` (включена по умолчанию для `--rootfs`, управляется полем `process.noNewPrivileges` в OCI `config.json` и флагами `--no-new-privileges` / `--allow-new-privileges`).
 * **Безопасное монтирование `/dev` (`tmpfs`):** защита точек монтирования `/proc` и `/dev` через `lstat` (запрет символических ссылок), монтирование изолированной `tmpfs` (`MS_NOSUID | MS_NOEXEC | MS_STRICTATIME`), создание символьных устройств `null`, `zero`, `full`, `random`, `urandom`, `tty` (`0666`) и стандартных ссылок `fd`, `stdin`, `stdout`, `stderr` до перемонтирования `/` в read-only и до сброса `CAP_MKNOD`.
+
+### Этап 4: Телеметрия, бенчмарки и отчет (В разработке)
+
+* **Сбор метрик ресурсов из cgroupfs v2 (`telemetry.hpp` / `telemetry.cpp`):** чтение `cpu.stat` (`usage_usec`, `user_usec`, `system_usec`, `nr_periods`, `nr_throttled`, `throttled_usec`), `memory.current`, `memory.peak`, `pids.current` и `pids.peak` с флагами `O_NOFOLLOW | O_NONBLOCK`, проверкой обычного файла через `fstat` (`S_ISREG`), защитой от переполнения `uint64_t` и ограничением размера читаемых файлов перед RAII-удалением контрольной группы (в диагностическом режиме `--verbose` метрики выводятся в `stderr`).
 
 ---
 
@@ -254,7 +261,7 @@ drwxr-xr-x    2 root     root          4096 sys
   - [x] Безопасное монтирование узлов `/dev` (`null`, `zero`, `urandom`).
 
 - [ ] **Этап 4: Телеметрия, бенчмарки и отчет**
-  - [ ] Сбор метрик ресурсов из cgroupfs (`cpu.stat`, `memory.current`, `memory.peak`, `pids.current`).
+  - [x] Сбор метрик ресурсов из cgroupfs (`cpu.stat`, `memory.current`, `memory.peak`, `pids.current`).
   - [ ] Вывод статистики после завершения работы контейнера.
   - [ ] Стресс-тестирование изоляции и лимитов.
   - [ ] Сравнение времени старта с промышленным `runc`.

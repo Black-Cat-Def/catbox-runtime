@@ -1,5 +1,6 @@
 #pragma once
 
+#include "telemetry.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -41,6 +42,7 @@ public:
     void require_controller(std::string_view controller) const;
     const std::vector<std::string>& controllers() const noexcept;
     CgroupControllerStatus controller_status() const noexcept;
+    CgroupMetrics collect_metrics() const;
     const std::filesystem::path& path() const noexcept;
 
 private:

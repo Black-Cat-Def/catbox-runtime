@@ -23,6 +23,7 @@ add_library(catbox_core STATIC
     src/cgroup.cpp
     src/oci.cpp
     src/sync.cpp
+    src/telemetry.cpp
     src/isolation.cpp
 )
 
