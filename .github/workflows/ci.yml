@@ -252,3 +252,20 @@ jobs:
 
           CAP_HOST="$(sudo ./build/catbox run --rootfs .rootfs/busybox --cap-drop ALL --cap-add SYS_ADMIN /bin/sh -c 'hostname cap-ok && hostname')"
           test "${CAP_HOST}" = "cap-ok"
+
+          NNP_OUT="$(sudo ./build/catbox run --verbose --rootfs .rootfs/busybox /bin/grep '^NoNewPrivs:' /proc/1/status 2>"${RUNNER_TEMP}/nnp.log")"
+          printf '%s\n' "${NNP_OUT}" | grep -q '^NoNewPrivs:[[:space:]]*1$'
+          grep -q 'PR_SET_NO_NEW_PRIVS=1' "${RUNNER_TEMP}/nnp.log"
+          rm -f "${RUNNER_TEMP}/nnp.log"
+
+          ALLOW_NNP_OUT="$(sudo ./build/catbox run --allow-new-privileges --rootfs .rootfs/busybox /bin/grep '^NoNewPrivs:' /proc/1/status)"
+          printf '%s\n' "${ALLOW_NNP_OUT}" | grep -q '^NoNewPrivs:[[:space:]]*0$'
+
+          NNP_BUNDLE_DIR="$(mktemp -d)"
+          ln -s "$(pwd)/.rootfs/busybox" "${NNP_BUNDLE_DIR}/rootfs"
+          ./build/catbox spec --bundle "${NNP_BUNDLE_DIR}" >/dev/null
+          NNP_BUNDLE_ON="$(sudo ./build/catbox run --bundle "${NNP_BUNDLE_DIR}" /bin/grep '^NoNewPrivs:' /proc/1/status)"
+          printf '%s\n' "${NNP_BUNDLE_ON}" | grep -q '^NoNewPrivs:[[:space:]]*1$'
+          NNP_BUNDLE_OFF="$(sudo ./build/catbox run --bundle "${NNP_BUNDLE_DIR}" --allow-new-privileges /bin/grep '^NoNewPrivs:' /proc/1/status)"
+          printf '%s\n' "${NNP_BUNDLE_OFF}" | grep -q '^NoNewPrivs:[[:space:]]*0$'
+          rm -rf "${NNP_BUNDLE_DIR}"

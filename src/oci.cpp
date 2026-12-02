@@ -835,6 +835,7 @@ ContainerConfig container_config_from_oci_spec(const OciSpec& spec, const std::f
     config.capabilities = spec.process.capabilities.has_value()
         ? spec.process.capabilities
         : default_oci_capabilities();
+    config.no_new_privileges = spec.process.no_new_privileges;
     config.container_id = extract_container_id_from_cgroups_path(spec.linux_config.cgroups_path);
 
     if (spec.linux_config.resources.has_value()) {

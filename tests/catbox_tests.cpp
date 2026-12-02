@@ -18,10 +18,15 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
+
+#ifndef PR_GET_NO_NEW_PRIVS
+#define PR_GET_NO_NEW_PRIVS 39
+#endif
 
 namespace {
 
@@ -894,6 +899,31 @@ void test_spawn_validation() {
     }
 }
 
+void test_no_new_privileges_syscall() {
+    const pid_t pid = ::fork();
+    CATBOX_EXPECT(pid >= 0);
+    if (pid == 0) {
+        bool ok = false;
+        try {
+            catbox::apply_no_new_privileges(false);
+            ok = (::prctl(PR_GET_NO_NEW_PRIVS, 0UL, 0UL, 0UL, 0UL) == 1);
+        } catch (...) {
+            ok = false;
+        }
+        ::_exit(ok ? 0 : 1);
+    }
+
+    if (pid > 0) {
+        int status = 0;
+        pid_t waited = -1;
+        do {
+            waited = ::waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        CATBOX_EXPECT(waited == pid);
+        CATBOX_EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+}
+
 bool expect_parse_oci_throws(std::string_view json_text) {
     try {
         (void)catbox::parse_oci_spec(json_text);
@@ -1359,6 +1389,7 @@ void test_oci_bundle_to_container_config() {
         CATBOX_EXPECT(cfg.env == spec.process.env);
         CATBOX_EXPECT(cfg.working_dir == "/");
         CATBOX_EXPECT(!cfg.readonly_rootfs);
+        CATBOX_EXPECT(cfg.no_new_privileges);
         CATBOX_EXPECT(cfg.container_id.empty());
         CATBOX_EXPECT(!cfg.memory_limit_bytes.has_value());
         CATBOX_EXPECT(!cfg.cpu_limit.has_value());
@@ -1375,6 +1406,7 @@ void test_oci_bundle_to_container_config() {
         spec.process.args = {"/bin/sh", "-c", "pwd"};
         spec.process.env = {"PATH=/bin", "FOO=bar"};
         spec.process.cwd = "/app";
+        spec.process.no_new_privileges = false;
         spec.linux_config.cgroups_path = "/catbox/web-01";
         catbox::OciLinuxResources res;
         res.memory = catbox::OciMemoryResources{std::uint64_t{67108864}};
@@ -1385,6 +1417,7 @@ void test_oci_bundle_to_container_config() {
         const catbox::ContainerConfig cfg = catbox::container_config_from_oci_spec(spec, bundle_dir);
         CATBOX_EXPECT(cfg.rootfs_path == abs_rootfs.string());
         CATBOX_EXPECT(cfg.readonly_rootfs);
+        CATBOX_EXPECT(!cfg.no_new_privileges);
         CATBOX_EXPECT(cfg.hostname == "oci-node");
         CATBOX_EXPECT(cfg.command == (std::vector<std::string>{"/bin/sh", "-c", "pwd"}));
         CATBOX_EXPECT(cfg.env == (std::vector<std::string>{"PATH=/bin", "FOO=bar"}));
@@ -1806,6 +1839,108 @@ void test_cli_capabilities_flags() {
     }
 }
 
+void test_cli_no_new_privileges_flags() {
+    const catbox::ContainerConfig default_cfg;
+    CATBOX_EXPECT(default_cfg.no_new_privileges);
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--rootfs", "/tmp/r", "/bin/sh"};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->no_new_privileges);
+    }
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--rootfs", "/tmp/r", "--no-new-privileges", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->no_new_privileges);
+    }
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--rootfs", "/tmp/r", "--allow-new-privileges", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && !res.config->no_new_privileges);
+    }
+
+    {
+        CerrCapture capture;
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--rootfs", "/tmp/r",
+            "--no-new-privileges", "--allow-new-privileges", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Error);
+        CATBOX_EXPECT(!res.config.has_value());
+        CATBOX_EXPECT(!capture.str().empty());
+    }
+
+    const std::filesystem::path bundle_dir =
+        std::filesystem::temp_directory_path() /
+        ("catbox_nnp_bundle_" + std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    std::filesystem::remove_all(bundle_dir, ec);
+    std::filesystem::create_directories(bundle_dir);
+    TempDirGuard dir_guard(bundle_dir);
+    const std::string bundle_str = bundle_dir.string();
+
+    catbox::OciSpec spec = catbox::default_oci_spec();
+    spec.process.no_new_privileges = true;
+    catbox::save_oci_spec_file(bundle_dir / "config.json", spec, true);
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--bundle", bundle_str};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->no_new_privileges);
+    }
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--bundle", bundle_str, "--allow-new-privileges"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && !res.config->no_new_privileges);
+    }
+
+    spec.process.no_new_privileges = false;
+    catbox::save_oci_spec_file(bundle_dir / "config.json", spec, true);
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--bundle", bundle_str};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && !res.config->no_new_privileges);
+    }
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--bundle", bundle_str, "--no-new-privileges"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->no_new_privileges);
+    }
+
+    {
+        CerrCapture capture;
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--bundle", bundle_str,
+            "--no-new-privileges", "--allow-new-privileges"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Error);
+        CATBOX_EXPECT(!res.config.has_value());
+        CATBOX_EXPECT(!capture.str().empty());
+    }
+}
+
 }
 
 int main() {
@@ -1824,6 +1959,7 @@ int main() {
     test_cgroup_cpu_limit();
     test_cgroup_pids_limit();
     test_spawn_validation();
+    test_no_new_privileges_syscall();
     test_oci_default_spec_and_serialization();
     test_oci_spec_parsing_custom();
     test_oci_spec_parsing_errors();
@@ -1834,6 +1970,7 @@ int main() {
     test_run_cli_bundle_parsing();
     test_capabilities_parsing_and_resolution();
     test_cli_capabilities_flags();
+    test_cli_no_new_privileges_flags();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

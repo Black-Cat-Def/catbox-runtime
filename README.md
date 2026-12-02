@@ -41,6 +41,7 @@ sequenceDiagram
     Container->>Container: mount("proc", "/proc", "proc")
     Container->>Container: close_extra_fds() + sanitize_environment(clearenv)
     Container->>Container: apply_capabilities (PR_CAPBSET_DROP + libcap + ambient)
+    Container->>Container: prctl(PR_SET_NO_NEW_PRIVS, 1)
     Container->>Container: execute_command (execvp целевого бинарника)
     Note over Container: Контейнер запущен (PID 1)
     
@@ -127,6 +128,7 @@ catbox/
 * **Генерация шаблона спецификации (`catbox spec`):** создание стандартного `config.json` без прав `root` с поддержкой флагов `--bundle`/`-b`, `--output`/`-o`, `--rootfs`, `--hostname`, `--force`/`-f` и `--help`/`-h`, а также проверкой существования целевого файла и родительского каталога.
 * **Запуск из OCI Bundle (`catbox run --bundle`):** чтение `<PATH>/config.json`, разрешение относительного `root.path` от каталога bundle, применение `hostname`, `root.readonly`, `process.args`, `process.env`, `process.cwd`, `linux.cgroupsPath` и лимитов `linux.resources` (`memory`, `cpu`, `pids`) с возможностью переопределения отдельных параметров через CLI.
 * **Сброс POSIX capabilities (`libcap` + `prctl`):** безопасный профиль из 11 возможностей по умолчанию (без `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_PTRACE` и др.), очистка bounding set (`PR_CAPBSET_DROP`) и `CapAmb` (`PR_CAP_AMBIENT_CLEAR_ALL`), применение `CapPrm`/`CapEff`/`CapInh` через `libcap`, проверка инвариантов ядра и настройка через `process.capabilities` или флаги `--cap-drop` / `--cap-add`.
+* **Запрет повышения привилегий (`PR_SET_NO_NEW_PRIVS`):** необратимая блокировка получения новых привилегий при `execve` через `prctl(PR_SET_NO_NEW_PRIVS, 1)` (включена по умолчанию для `--rootfs`, управляется полем `process.noNewPrivileges` в OCI `config.json` и флагами `--no-new-privileges` / `--allow-new-privileges`).
 
 ---
 
@@ -246,7 +248,7 @@ drwxr-xr-x    2 root     root          4096 sys
   - [x] Команда `catbox spec` для генерации стандартного шаблона спецификации `config.json`.
   - [x] Поддержка запуска из OCI Bundle (`catbox run --bundle <PATH>`).
   - [x] Сброс опасных POSIX capabilities (`libcap`).
-  - [ ] Запрет повышения привилегий через `prctl(PR_SET_NO_NEW_PRIVS)`.
+  - [x] Запрет повышения привилегий через `prctl(PR_SET_NO_NEW_PRIVS)`.
   - [ ] Безопасное монтирование узлов `/dev` (`null`, `zero`, `urandom`).
 
 - [ ] **Этап 4: Телеметрия, бенчмарки и отчет**

@@ -32,6 +32,7 @@ struct ContainerConfig {
     std::string working_dir = "/";
     bool readonly_rootfs = false;
     std::optional<OciCapabilities> capabilities;
+    bool no_new_privileges = true;
     bool verbose = false;
     bool new_session = false;
 };

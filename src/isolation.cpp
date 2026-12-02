@@ -42,6 +42,10 @@
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
 
+#ifndef PR_SET_NO_NEW_PRIVS
+#define PR_SET_NO_NEW_PRIVS 38
+#endif
+
 namespace catbox {
 
 namespace {
@@ -521,6 +525,10 @@ int child_entrypoint(void* arg) {
             : default_oci_capabilities();
         apply_capabilities(effective_caps, ctx->config.verbose);
 
+        if (ctx->config.no_new_privileges) {
+            apply_no_new_privileges(ctx->config.verbose);
+        }
+
         execute_command(ctx->config.command);
     } catch (const std::exception& e) {
         std::cerr << "catbox [init]: " << e.what() << "\n";
@@ -533,6 +541,17 @@ int child_entrypoint(void* arg) {
     return 1;
 }
 
+}
+
+void apply_no_new_privileges(bool verbose) {
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL) < 0) {
+        throw std::runtime_error(
+            "prctl(PR_SET_NO_NEW_PRIVS, 1): " + std::string(std::strerror(errno))
+        );
+    }
+    if (verbose) {
+        std::cerr << "catbox [info]: установлен флаг ядра PR_SET_NO_NEW_PRIVS=1\n";
+    }
 }
 
 int spawn_container_process(const ContainerConfig& config) {
