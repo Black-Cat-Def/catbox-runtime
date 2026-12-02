@@ -871,14 +871,25 @@ void test_spawn_validation() {
         cfg.command = {"/bin/true"};
         catbox::CgroupMetrics stale_metrics;
         stale_metrics.memory_current_bytes = std::uint64_t{4096};
+        catbox::ContainerRunStats stale_stats;
+        stale_stats.container_id = "stale";
+        stale_stats.exit_code = 42;
+        stale_stats.term_signal = 9;
+        stale_stats.wall_time_usec = std::uint64_t{999};
+        stale_stats.metrics = stale_metrics;
         bool threw = false;
         try {
-            (void)catbox::spawn_container_process(cfg, &stale_metrics);
+            (void)catbox::spawn_container_process(cfg, &stale_metrics, &stale_stats);
         } catch (const std::runtime_error&) {
             threw = true;
         }
         CATBOX_EXPECT(threw);
         CATBOX_EXPECT(!stale_metrics.has_any());
+        CATBOX_EXPECT(stale_stats.container_id.empty());
+        CATBOX_EXPECT(stale_stats.exit_code == 0);
+        CATBOX_EXPECT(!stale_stats.term_signal.has_value());
+        CATBOX_EXPECT(stale_stats.wall_time_usec == std::uint64_t{0});
+        CATBOX_EXPECT(!stale_stats.metrics.has_any());
     }
 
     {
@@ -2344,6 +2355,227 @@ void test_cgroup_manager_collect_metrics() {
     CATBOX_EXPECT(!std::filesystem::exists(leaf_dir));
 }
 
+void test_telemetry_formatting_units() {
+    CATBOX_EXPECT(catbox::format_bytes(std::uint64_t{0}) == "0 Б");
+    CATBOX_EXPECT(catbox::format_bytes(std::uint64_t{1023}) == "1023 Б");
+    CATBOX_EXPECT(catbox::format_bytes(std::uint64_t{1024}) == "1.00 KiB");
+    CATBOX_EXPECT(catbox::format_bytes(std::uint64_t{1536}) == "1.50 KiB");
+    CATBOX_EXPECT(catbox::format_bytes(std::uint64_t{262144}) == "256.00 KiB");
+    CATBOX_EXPECT(catbox::format_bytes(std::uint64_t{1048575}) == "1.00 MiB");
+    CATBOX_EXPECT(catbox::format_bytes(std::uint64_t{67108864}) == "64.00 MiB");
+    CATBOX_EXPECT(catbox::format_bytes(std::uint64_t{1073741824}) == "1.00 GiB");
+    CATBOX_EXPECT(catbox::format_bytes(std::uint64_t{1099511627776ULL}) == "1.00 TiB");
+    CATBOX_EXPECT(catbox::format_bytes(std::uint64_t{18446744073709551615ULL}) == "16.00 EiB");
+
+    CATBOX_EXPECT(catbox::format_duration_usec(std::uint64_t{0}) == "0 мкс");
+    CATBOX_EXPECT(catbox::format_duration_usec(std::uint64_t{999}) == "999 мкс");
+    CATBOX_EXPECT(catbox::format_duration_usec(std::uint64_t{1000}) == "1.00 мс");
+    CATBOX_EXPECT(catbox::format_duration_usec(std::uint64_t{8438}) == "8.44 мс");
+    CATBOX_EXPECT(catbox::format_duration_usec(std::uint64_t{999999}) == "1.00 с");
+    CATBOX_EXPECT(catbox::format_duration_usec(std::uint64_t{1848301}) == "1.85 с");
+    CATBOX_EXPECT(catbox::format_duration_usec(std::uint64_t{60000000}) == "60.00 с");
+}
+
+void test_telemetry_stats_text_and_json() {
+    {
+        catbox::ContainerRunStats stats;
+        stats.container_id = "mybox";
+        stats.exit_code = 0;
+        stats.wall_time_usec = std::uint64_t{1234567};
+        stats.memory_limit_bytes = std::uint64_t{67108864};
+        stats.cpu_limit = catbox::CpuLimit{std::uint64_t{50000}, std::uint64_t{100000}};
+        stats.pids_limit = std::uint64_t{32};
+        catbox::CpuStatMetrics cpu;
+        cpu.usage_usec = std::uint64_t{102644};
+        cpu.user_usec = std::uint64_t{99564};
+        cpu.system_usec = std::uint64_t{3080};
+        cpu.nr_periods = std::uint64_t{20};
+        cpu.nr_throttled = std::uint64_t{2};
+        cpu.throttled_usec = std::uint64_t{25000};
+        stats.metrics.cpu = cpu;
+        stats.metrics.memory_current_bytes = std::uint64_t{262144};
+        stats.metrics.memory_peak_bytes = std::uint64_t{262144};
+        stats.metrics.pids_current = std::uint64_t{0};
+        stats.metrics.pids_peak = std::uint64_t{4};
+
+        const std::string text = catbox::format_container_stats_text(stats);
+        CATBOX_EXPECT(text.find("--- Статистика контейнера (mybox) ---") != std::string::npos);
+        CATBOX_EXPECT(text.find("Код возврата:       0\n") != std::string::npos);
+        CATBOX_EXPECT(text.find("Время выполнения:   1.23 с (1234567 мкс)\n") != std::string::npos);
+        CATBOX_EXPECT(text.find("CPU (всего):        102.64 мс (user: 99.56 мс, system: 3.08 мс)\n") != std::string::npos);
+        CATBOX_EXPECT(text.find("Лимит CPU:          0.50 CPU (50000/100000 мкс)\n") != std::string::npos);
+        CATBOX_EXPECT(text.find("Троттлинг CPU:      2 из 20 периодов (25.00 мс)\n") != std::string::npos);
+        CATBOX_EXPECT(text.find("Память (пик):       256.00 KiB (262144 Б) / лимит 64.00 MiB (0.39%)\n") != std::string::npos);
+        CATBOX_EXPECT(text.find("Память (текущая):   256.00 KiB (262144 Б)\n") != std::string::npos);
+        CATBOX_EXPECT(text.find("Процессы (пик):     4 / лимит 32\n") != std::string::npos);
+        CATBOX_EXPECT(text.find("Процессы (текущие): 0\n") != std::string::npos);
+
+        const std::size_t first_nl = text.find('\n');
+        const std::size_t last_nl = text.rfind('\n', text.size() - 2U);
+        CATBOX_EXPECT(first_nl != std::string::npos && last_nl != std::string::npos);
+        const std::string first_line = text.substr(0U, first_nl);
+        const std::string last_line = text.substr(last_nl + 1U, text.size() - last_nl - 2U);
+        std::size_t first_cps = 0U;
+        for (const char ch : first_line) {
+            if ((static_cast<unsigned char>(ch) & 0xC0U) != 0x80U) {
+                ++first_cps;
+            }
+        }
+        CATBOX_EXPECT(last_line == std::string(first_cps, '-'));
+
+        const std::string pretty_json = catbox::format_container_stats_json(stats, 2);
+        CATBOX_EXPECT(!pretty_json.empty() && pretty_json.back() == '\n');
+        const nlohmann::json parsed = nlohmann::json::parse(pretty_json);
+        CATBOX_EXPECT(parsed.at("containerId") == "mybox");
+        CATBOX_EXPECT(parsed.at("exitCode") == 0);
+        CATBOX_EXPECT(parsed.at("termSignal").is_null());
+        CATBOX_EXPECT(parsed.at("wallTimeUsec") == std::uint64_t{1234567});
+        CATBOX_EXPECT(parsed.at("limits").at("memoryBytes") == std::uint64_t{67108864});
+        CATBOX_EXPECT(parsed.at("limits").at("cpuQuotaUsec") == std::uint64_t{50000});
+        CATBOX_EXPECT(parsed.at("limits").at("cpuPeriodUsec") == std::uint64_t{100000});
+        CATBOX_EXPECT(parsed.at("limits").at("pidsMax") == std::uint64_t{32});
+        CATBOX_EXPECT(parsed.at("cpu").at("usageUsec") == std::uint64_t{102644});
+        CATBOX_EXPECT(parsed.at("cpu").at("userUsec") == std::uint64_t{99564});
+        CATBOX_EXPECT(parsed.at("cpu").at("systemUsec") == std::uint64_t{3080});
+        CATBOX_EXPECT(parsed.at("cpu").at("nrPeriods") == std::uint64_t{20});
+        CATBOX_EXPECT(parsed.at("cpu").at("nrThrottled") == std::uint64_t{2});
+        CATBOX_EXPECT(parsed.at("cpu").at("throttledUsec") == std::uint64_t{25000});
+        CATBOX_EXPECT(parsed.at("memory").at("currentBytes") == std::uint64_t{262144});
+        CATBOX_EXPECT(parsed.at("memory").at("peakBytes") == std::uint64_t{262144});
+        CATBOX_EXPECT(parsed.at("pids").at("current") == std::uint64_t{0});
+        CATBOX_EXPECT(parsed.at("pids").at("peak") == std::uint64_t{4});
+
+        const std::string compact_json = catbox::format_container_stats_json(stats, -1);
+        CATBOX_EXPECT(!compact_json.empty() && compact_json.back() == '\n');
+        CATBOX_EXPECT(compact_json.find('\n') == compact_json.size() - 1U);
+        const nlohmann::json parsed_compact = nlohmann::json::parse(compact_json);
+        CATBOX_EXPECT(parsed_compact == parsed);
+    }
+
+    {
+        catbox::ContainerRunStats sparse;
+        sparse.exit_code = 137;
+        sparse.wall_time_usec = std::uint64_t{450};
+
+        const std::string text_exit = catbox::format_container_stats_text(sparse);
+        CATBOX_EXPECT(text_exit.find("--- Статистика контейнера (unknown) ---") != std::string::npos);
+        CATBOX_EXPECT(text_exit.find("Код возврата:       137\n") != std::string::npos);
+        CATBOX_EXPECT(text_exit.find("(сигнал 9)") == std::string::npos);
+        CATBOX_EXPECT(text_exit.find("Время выполнения:   450 мкс\n") != std::string::npos);
+        CATBOX_EXPECT(text_exit.find("CPU (всего):        н/д\n") != std::string::npos);
+        CATBOX_EXPECT(text_exit.find("Лимит CPU:") == std::string::npos);
+        CATBOX_EXPECT(text_exit.find("Троттлинг CPU:") == std::string::npos);
+        CATBOX_EXPECT(text_exit.find("Память (пик):       н/д\n") != std::string::npos);
+        CATBOX_EXPECT(text_exit.find("Память (текущая):   н/д\n") != std::string::npos);
+        CATBOX_EXPECT(text_exit.find("Процессы (пик):     н/д\n") != std::string::npos);
+        CATBOX_EXPECT(text_exit.find("Процессы (текущие): н/д\n") != std::string::npos);
+
+        const nlohmann::json parsed_exit = nlohmann::json::parse(catbox::format_container_stats_json(sparse));
+        CATBOX_EXPECT(parsed_exit.at("containerId") == "");
+        CATBOX_EXPECT(parsed_exit.at("exitCode") == 137);
+        CATBOX_EXPECT(parsed_exit.at("termSignal").is_null());
+        CATBOX_EXPECT(parsed_exit.at("wallTimeUsec") == std::uint64_t{450});
+        CATBOX_EXPECT(parsed_exit.at("limits").at("memoryBytes").is_null());
+        CATBOX_EXPECT(parsed_exit.at("limits").at("cpuQuotaUsec").is_null());
+        CATBOX_EXPECT(parsed_exit.at("limits").at("cpuPeriodUsec").is_null());
+        CATBOX_EXPECT(parsed_exit.at("limits").at("pidsMax").is_null());
+        CATBOX_EXPECT(parsed_exit.at("cpu").at("usageUsec").is_null());
+        CATBOX_EXPECT(parsed_exit.at("memory").at("currentBytes").is_null());
+        CATBOX_EXPECT(parsed_exit.at("memory").at("peakBytes").is_null());
+        CATBOX_EXPECT(parsed_exit.at("pids").at("current").is_null());
+        CATBOX_EXPECT(parsed_exit.at("pids").at("peak").is_null());
+
+        sparse.term_signal = 9;
+        sparse.memory_limit_bytes = std::uint64_t{8} * 1024U * 1024U * 1024U;
+        sparse.metrics.memory_peak_bytes = std::uint64_t{256} * 1024U;
+        sparse.cpu_limit = catbox::CpuLimit{std::uint64_t{1000}, std::uint64_t{1000000}};
+
+        const std::string text_sig = catbox::format_container_stats_text(sparse);
+        CATBOX_EXPECT(text_sig.find("Код возврата:       137 (сигнал 9)\n") != std::string::npos);
+        CATBOX_EXPECT(text_sig.find("Лимит CPU:          <0.01 CPU (1000/1000000 мкс)\n") != std::string::npos);
+        CATBOX_EXPECT(text_sig.find("Память (пик):       256.00 KiB (262144 Б) / лимит 8.00 GiB (<0.01%)\n") != std::string::npos);
+
+        const nlohmann::json parsed_sig = nlohmann::json::parse(catbox::format_container_stats_json(sparse));
+        CATBOX_EXPECT(parsed_sig.at("exitCode") == 137);
+        CATBOX_EXPECT(parsed_sig.at("termSignal") == 9);
+    }
+}
+
+void test_cli_stats_flags() {
+    {
+        const catbox::ContainerConfig default_cfg;
+        CATBOX_EXPECT(default_cfg.stats_mode == catbox::StatsOutputMode::None);
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--rootfs", "/tmp/r", "/bin/sh"};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->stats_mode == catbox::StatsOutputMode::None);
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--stats", "--rootfs", "/tmp/r", "/bin/sh"};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->stats_mode == catbox::StatsOutputMode::Text);
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--stats-json", "--rootfs", "/tmp/r", "/bin/sh"};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->stats_mode == catbox::StatsOutputMode::Json);
+    }
+
+    {
+        CerrCapture capture;
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--stats", "--stats-json", "--rootfs", "/tmp/r", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Error);
+        CATBOX_EXPECT(!res.config.has_value());
+        CATBOX_EXPECT(!capture.str().empty());
+    }
+
+    const std::filesystem::path bundle_dir =
+        std::filesystem::temp_directory_path() /
+        ("catbox_stats_bundle_" + std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    std::filesystem::remove_all(bundle_dir, ec);
+    std::filesystem::create_directories(bundle_dir);
+    TempDirGuard dir_guard(bundle_dir);
+    const std::string bundle_str = bundle_dir.string();
+
+    catbox::save_oci_spec_file(bundle_dir / "config.json", catbox::default_oci_spec(), true);
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--bundle", bundle_str, "--stats"};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->stats_mode == catbox::StatsOutputMode::Text);
+    }
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--bundle", bundle_str, "--stats-json"};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->stats_mode == catbox::StatsOutputMode::Json);
+    }
+
+    {
+        CerrCapture capture;
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--bundle", bundle_str, "--stats", "--stats-json"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Error);
+        CATBOX_EXPECT(!res.config.has_value());
+        CATBOX_EXPECT(!capture.str().empty());
+    }
+}
+
 }
 
 int main() {
@@ -2365,6 +2597,9 @@ int main() {
     test_telemetry_cpu_stat_parsing();
     test_telemetry_collect_cgroup_metrics();
     test_cgroup_manager_collect_metrics();
+    test_telemetry_formatting_units();
+    test_telemetry_stats_text_and_json();
+    test_cli_stats_flags();
     test_spawn_validation();
     test_no_new_privileges_syscall();
     test_default_dev_nodes();

@@ -15,6 +15,10 @@ struct DeviceNodeSpec {
 
 std::vector<DeviceNodeSpec> default_dev_nodes();
 void apply_no_new_privileges(bool verbose = false);
-int spawn_container_process(const ContainerConfig& config, CgroupMetrics* metrics_out = nullptr);
+int spawn_container_process(
+    const ContainerConfig& config,
+    CgroupMetrics* metrics_out = nullptr,
+    ContainerRunStats* stats_out = nullptr
+);
 
 }

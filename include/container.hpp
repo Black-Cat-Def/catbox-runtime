@@ -20,6 +20,12 @@ struct OciCapabilities {
     std::vector<std::string> ambient;
 };
 
+enum class StatsOutputMode {
+    None,
+    Text,
+    Json
+};
+
 struct ContainerConfig {
     std::string rootfs_path;
     std::string hostname = "catbox";
@@ -35,6 +41,7 @@ struct ContainerConfig {
     bool no_new_privileges = true;
     bool verbose = false;
     bool new_session = false;
+    StatsOutputMode stats_mode = StatsOutputMode::None;
 };
 
 }

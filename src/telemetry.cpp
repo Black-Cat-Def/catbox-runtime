@@ -6,9 +6,11 @@
 #include <fcntl.h>
 #include <iostream>
 #include <limits>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 namespace catbox {
 
@@ -173,6 +175,114 @@ std::optional<std::uint64_t>* select_cpu_stat_field(CpuStatMetrics& metrics, std
     return nullptr;
 }
 
+std::string format_two_decimals(std::uint64_t whole, std::uint64_t frac) {
+    std::string out = std::to_string(whole);
+    out.push_back('.');
+    out.push_back(static_cast<char>('0' + (frac / 10U) % 10U));
+    out.push_back(static_cast<char>('0' + (frac % 10U)));
+    return out;
+}
+
+void divide_round_two_decimals(
+    std::uint64_t value,
+    std::uint64_t unit,
+    std::uint64_t& whole_out,
+    std::uint64_t& frac_out
+) {
+    if (unit == 0U) {
+        whole_out = 0U;
+        frac_out = 0U;
+        return;
+    }
+    if (unit > std::numeric_limits<std::uint64_t>::max() / 10U) {
+        value >>= 4U;
+        unit >>= 4U;
+    }
+    const std::uint64_t whole_raw = value / unit;
+    const std::uint64_t rem = value % unit;
+    const std::uint64_t rem10 = rem * 10U;
+    const std::uint64_t d1 = rem10 / unit;
+    const std::uint64_t rem1 = rem10 % unit;
+    const std::uint64_t rem100 = rem1 * 10U;
+    const std::uint64_t d2 = rem100 / unit;
+    const std::uint64_t rem2 = rem100 % unit;
+
+    std::uint64_t frac = d1 * 10U + d2;
+    if (rem2 >= unit - rem2) {
+        ++frac;
+    }
+    if (frac >= 100U) {
+        whole_out = whole_raw + 1U;
+        frac_out = frac - 100U;
+    } else {
+        whole_out = whole_raw;
+        frac_out = frac;
+    }
+}
+
+std::string format_percentage(std::uint64_t part, std::uint64_t total) {
+    if (total == 0U) {
+        return "0.00%";
+    }
+    if (part == 0U) {
+        return "0.00%";
+    }
+    if (total > std::numeric_limits<std::uint64_t>::max() / 10U) {
+        part >>= 4U;
+        total >>= 4U;
+        if (total == 0U) {
+            return "0.00%";
+        }
+        if (part == 0U) {
+            return "<0.01%";
+        }
+    }
+
+    const std::uint64_t q = part / total;
+    std::uint64_t rem = part % total;
+    std::uint64_t bp = 0U;
+    for (int step = 0; step < 4; ++step) {
+        const std::uint64_t scaled = rem * 10U;
+        bp = bp * 10U + (scaled / total);
+        rem = scaled % total;
+    }
+    if (rem >= total - rem) {
+        ++bp;
+    }
+    if (q == 0U && bp == 0U) {
+        return "<0.01%";
+    }
+    constexpr std::uint64_t kMaxQuotient =
+        (std::numeric_limits<std::uint64_t>::max() - 100U) / 100U;
+    const std::uint64_t safe_q = q > kMaxQuotient ? kMaxQuotient : q;
+    return format_two_decimals(safe_q * 100U + (bp / 100U), bp % 100U) + "%";
+}
+
+std::string format_bytes_detailed(std::uint64_t bytes) {
+    if (bytes < 1024U) {
+        return format_bytes(bytes);
+    }
+    return format_bytes(bytes) + " (" + std::to_string(bytes) + " Б)";
+}
+
+std::size_t utf8_codepoint_count(std::string_view text) {
+    std::size_t count = 0U;
+    for (const char ch : text) {
+        if ((static_cast<unsigned char>(ch) & 0xC0U) != 0x80U) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+template <typename T>
+nlohmann::ordered_json optional_to_json(const std::optional<T>& value) {
+    if (value.has_value()) {
+        return nlohmann::ordered_json(*value);
+    }
+    return nlohmann::ordered_json(nullptr);
+}
+
 }
 
 bool CpuStatMetrics::has_any() const noexcept {
@@ -330,6 +440,236 @@ CgroupMetrics collect_cgroup_metrics(const std::filesystem::path& cgroup_dir, bo
     metrics.pids_peak = read_uint64_metric(cgroup_dir / "pids.peak", verbose);
 
     return metrics;
+}
+
+std::string format_bytes(std::uint64_t bytes) {
+    if (bytes < 1024U) {
+        return std::to_string(bytes) + " Б";
+    }
+
+    struct ByteUnit {
+        std::uint64_t scale;
+        const char* label;
+    };
+    constexpr ByteUnit kUnits[] = {
+        {std::uint64_t{1} << 10U, "KiB"},
+        {std::uint64_t{1} << 20U, "MiB"},
+        {std::uint64_t{1} << 30U, "GiB"},
+        {std::uint64_t{1} << 40U, "TiB"},
+        {std::uint64_t{1} << 50U, "PiB"},
+        {std::uint64_t{1} << 60U, "EiB"},
+    };
+    constexpr std::size_t kUnitCount = sizeof(kUnits) / sizeof(kUnits[0]);
+
+    std::size_t unit_index = 0U;
+    for (std::size_t idx = 1U; idx < kUnitCount; ++idx) {
+        if (bytes >= kUnits[idx].scale) {
+            unit_index = idx;
+        } else {
+            break;
+        }
+    }
+
+    std::uint64_t whole = 0U;
+    std::uint64_t frac = 0U;
+    divide_round_two_decimals(bytes, kUnits[unit_index].scale, whole, frac);
+
+    if (whole >= 1024U && unit_index + 1U < kUnitCount) {
+        ++unit_index;
+        whole = 1U;
+        frac = 0U;
+    }
+
+    return format_two_decimals(whole, frac) + " " + kUnits[unit_index].label;
+}
+
+std::string format_duration_usec(std::uint64_t usec) {
+    if (usec < 1000U) {
+        return std::to_string(usec) + " мкс";
+    }
+    if (usec < 1000000U) {
+        std::uint64_t whole = 0U;
+        std::uint64_t frac = 0U;
+        divide_round_two_decimals(usec, 1000U, whole, frac);
+        if (whole >= 1000U) {
+            return "1.00 с";
+        }
+        return format_two_decimals(whole, frac) + " мс";
+    }
+    std::uint64_t whole = 0U;
+    std::uint64_t frac = 0U;
+    divide_round_two_decimals(usec, 1000000U, whole, frac);
+    return format_two_decimals(whole, frac) + " с";
+}
+
+std::string format_container_stats_text(const ContainerRunStats& stats) {
+    const std::string display_id = stats.container_id.empty()
+        ? std::string("unknown")
+        : stats.container_id;
+    const std::string header = "--- Статистика контейнера (" + display_id + ") ---";
+
+    std::string out = header + "\n";
+
+    out += "Код возврата:       " + std::to_string(stats.exit_code);
+    if (stats.term_signal.has_value()) {
+        out += " (сигнал " + std::to_string(*stats.term_signal) + ")";
+    }
+    out.push_back('\n');
+
+    out += "Время выполнения:   " + format_duration_usec(stats.wall_time_usec);
+    if (stats.wall_time_usec >= 1000U) {
+        out += " (" + std::to_string(stats.wall_time_usec) + " мкс)";
+    }
+    out.push_back('\n');
+
+    out += "CPU (всего):        ";
+    if (stats.metrics.cpu.has_value() && stats.metrics.cpu->usage_usec.has_value()) {
+        out += format_duration_usec(*stats.metrics.cpu->usage_usec);
+        if (stats.metrics.cpu->user_usec.has_value() || stats.metrics.cpu->system_usec.has_value()) {
+            const std::string user_str = stats.metrics.cpu->user_usec.has_value()
+                ? format_duration_usec(*stats.metrics.cpu->user_usec)
+                : std::string("н/д");
+            const std::string sys_str = stats.metrics.cpu->system_usec.has_value()
+                ? format_duration_usec(*stats.metrics.cpu->system_usec)
+                : std::string("н/д");
+            out += " (user: " + user_str + ", system: " + sys_str + ")";
+        }
+    } else {
+        out += "н/д";
+    }
+    out.push_back('\n');
+
+    if (stats.cpu_limit.has_value() && stats.cpu_limit->period_us > 0U) {
+        std::uint64_t whole_cores = 0U;
+        std::uint64_t frac_cores = 0U;
+        divide_round_two_decimals(
+            stats.cpu_limit->quota_us,
+            stats.cpu_limit->period_us,
+            whole_cores,
+            frac_cores
+        );
+        const std::string cores_str = (stats.cpu_limit->quota_us > 0U && whole_cores == 0U && frac_cores == 0U)
+            ? std::string("<0.01")
+            : format_two_decimals(whole_cores, frac_cores);
+        out += "Лимит CPU:          " + cores_str +
+               " CPU (" + std::to_string(stats.cpu_limit->quota_us) + "/" +
+               std::to_string(stats.cpu_limit->period_us) + " мкс)\n";
+    }
+
+    if (stats.metrics.cpu.has_value()) {
+        const CpuStatMetrics& cpu = *stats.metrics.cpu;
+        const bool has_throttle_fields = cpu.nr_throttled.has_value() || cpu.throttled_usec.has_value();
+        const bool show_throttle = stats.cpu_limit.has_value() ||
+            (cpu.nr_throttled.has_value() && *cpu.nr_throttled > 0U);
+        if (has_throttle_fields && show_throttle) {
+            const std::string throttled_count = cpu.nr_throttled.has_value()
+                ? std::to_string(*cpu.nr_throttled)
+                : std::string("н/д");
+            const std::string periods_count = cpu.nr_periods.has_value()
+                ? std::to_string(*cpu.nr_periods)
+                : std::string("н/д");
+            const std::string throttled_time = cpu.throttled_usec.has_value()
+                ? format_duration_usec(*cpu.throttled_usec)
+                : std::string("н/д");
+            out += "Троттлинг CPU:      " + throttled_count + " из " + periods_count +
+                   " периодов (" + throttled_time + ")\n";
+        }
+    }
+
+    out += "Память (пик):       ";
+    if (stats.metrics.memory_peak_bytes.has_value()) {
+        out += format_bytes_detailed(*stats.metrics.memory_peak_bytes);
+    } else {
+        out += "н/д";
+    }
+    if (stats.memory_limit_bytes.has_value()) {
+        out += " / лимит " + format_bytes(*stats.memory_limit_bytes);
+        if (stats.metrics.memory_peak_bytes.has_value() && *stats.memory_limit_bytes > 0U) {
+            out += " (" + format_percentage(*stats.metrics.memory_peak_bytes, *stats.memory_limit_bytes) + ")";
+        }
+    }
+    out.push_back('\n');
+
+    out += "Память (текущая):   ";
+    if (stats.metrics.memory_current_bytes.has_value()) {
+        out += format_bytes_detailed(*stats.metrics.memory_current_bytes);
+    } else {
+        out += "н/д";
+    }
+    out.push_back('\n');
+
+    out += "Процессы (пик):     ";
+    if (stats.metrics.pids_peak.has_value()) {
+        out += std::to_string(*stats.metrics.pids_peak);
+    } else {
+        out += "н/д";
+    }
+    if (stats.pids_limit.has_value()) {
+        out += " / лимит " + std::to_string(*stats.pids_limit);
+    }
+    out.push_back('\n');
+
+    out += "Процессы (текущие): ";
+    if (stats.metrics.pids_current.has_value()) {
+        out += std::to_string(*stats.metrics.pids_current);
+    } else {
+        out += "н/д";
+    }
+    out.push_back('\n');
+
+    out += std::string(utf8_codepoint_count(header), '-');
+    out.push_back('\n');
+    return out;
+}
+
+std::string format_container_stats_json(const ContainerRunStats& stats, int indent) {
+    nlohmann::ordered_json limits_obj = nlohmann::ordered_json::object();
+    limits_obj["memoryBytes"] = optional_to_json(stats.memory_limit_bytes);
+    if (stats.cpu_limit.has_value()) {
+        limits_obj["cpuQuotaUsec"] = stats.cpu_limit->quota_us;
+        limits_obj["cpuPeriodUsec"] = stats.cpu_limit->period_us;
+    } else {
+        limits_obj["cpuQuotaUsec"] = nullptr;
+        limits_obj["cpuPeriodUsec"] = nullptr;
+    }
+    limits_obj["pidsMax"] = optional_to_json(stats.pids_limit);
+
+    nlohmann::ordered_json cpu_obj = nlohmann::ordered_json::object();
+    if (stats.metrics.cpu.has_value()) {
+        cpu_obj["usageUsec"] = optional_to_json(stats.metrics.cpu->usage_usec);
+        cpu_obj["userUsec"] = optional_to_json(stats.metrics.cpu->user_usec);
+        cpu_obj["systemUsec"] = optional_to_json(stats.metrics.cpu->system_usec);
+        cpu_obj["nrPeriods"] = optional_to_json(stats.metrics.cpu->nr_periods);
+        cpu_obj["nrThrottled"] = optional_to_json(stats.metrics.cpu->nr_throttled);
+        cpu_obj["throttledUsec"] = optional_to_json(stats.metrics.cpu->throttled_usec);
+    } else {
+        cpu_obj["usageUsec"] = nullptr;
+        cpu_obj["userUsec"] = nullptr;
+        cpu_obj["systemUsec"] = nullptr;
+        cpu_obj["nrPeriods"] = nullptr;
+        cpu_obj["nrThrottled"] = nullptr;
+        cpu_obj["throttledUsec"] = nullptr;
+    }
+
+    nlohmann::ordered_json memory_obj = nlohmann::ordered_json::object();
+    memory_obj["currentBytes"] = optional_to_json(stats.metrics.memory_current_bytes);
+    memory_obj["peakBytes"] = optional_to_json(stats.metrics.memory_peak_bytes);
+
+    nlohmann::ordered_json pids_obj = nlohmann::ordered_json::object();
+    pids_obj["current"] = optional_to_json(stats.metrics.pids_current);
+    pids_obj["peak"] = optional_to_json(stats.metrics.pids_peak);
+
+    nlohmann::ordered_json root = nlohmann::ordered_json::object();
+    root["containerId"] = stats.container_id;
+    root["exitCode"] = stats.exit_code;
+    root["termSignal"] = optional_to_json(stats.term_signal);
+    root["wallTimeUsec"] = stats.wall_time_usec;
+    root["limits"] = std::move(limits_obj);
+    root["cpu"] = std::move(cpu_obj);
+    root["memory"] = std::move(memory_obj);
+    root["pids"] = std::move(pids_obj);
+
+    return root.dump(indent) + "\n";
 }
 
 }

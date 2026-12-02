@@ -74,8 +74,14 @@ jobs:
         run: |
           ./build/catbox --help >/dev/null
           ./build/catbox --version >/dev/null
-          ./build/catbox run --help >/dev/null
+          RUN_HELP="$(./build/catbox run --help)"
+          printf '%s\n' "${RUN_HELP}" | grep -q -- '--stats'
+          printf '%s\n' "${RUN_HELP}" | grep -q -- '--stats-json'
           ./build/catbox spec --help >/dev/null
+          if ./build/catbox run --stats --stats-json --rootfs /tmp /bin/true 2>/dev/null; then
+            echo "Expected mutually exclusive --stats and --stats-json to fail"
+            exit 1
+          fi
           SPEC_DIR="$(mktemp -d)"
           ./build/catbox spec --bundle "${SPEC_DIR}" --rootfs .rootfs/busybox --hostname ci-spec-box >/dev/null
           test -f "${SPEC_DIR}/config.json"
@@ -326,8 +332,42 @@ jobs:
           rm -f "${METRICS_ERR}"
 
           QUIET_ERR="$(sudo ./build/catbox run --id ci-metrics-quiet --rootfs .rootfs/busybox /bin/true 2>&1 >/dev/null)"
-          if printf '%s\n' "${QUIET_ERR}" | grep -q 'метрики cgroup v2:'; then
-            echo "Unexpected verbose metrics output in non-verbose mode"
+          if printf '%s\n' "${QUIET_ERR}" | grep -Eq 'метрики cgroup v2:|Статистика контейнера|"containerId"'; then
+            echo "Unexpected metrics or stats output without --verbose/--stats"
             exit 1
           fi
           test ! -d /sys/fs/cgroup/catbox/ci-metrics-quiet
+
+          STATS_ERR="${RUNNER_TEMP}/stats_text.log"
+          STATS_OUT="$(sudo ./build/catbox run --stats --id ci-stats-text --memory 64M --cpu 0.5 --pids 32 --rootfs .rootfs/busybox /bin/echo stdout_clean 2>"${STATS_ERR}")"
+          test "${STATS_OUT}" = "stdout_clean"
+          grep -q 'Статистика контейнера (ci-stats-text)' "${STATS_ERR}"
+          grep -q 'Код возврата:' "${STATS_ERR}"
+          grep -q 'Время выполнения:' "${STATS_ERR}"
+          grep -q 'CPU (всего):' "${STATS_ERR}"
+          grep -q 'Лимит CPU:' "${STATS_ERR}"
+          grep -q 'Троттлинг CPU:' "${STATS_ERR}"
+          grep -q 'Память (пик):' "${STATS_ERR}"
+          grep -q 'Процессы (пик):' "${STATS_ERR}"
+          test ! -d /sys/fs/cgroup/catbox/ci-stats-text
+          rm -f "${STATS_ERR}"
+
+          STATS_JSON="${RUNNER_TEMP}/stats.json"
+          set +e
+          sudo ./build/catbox run --stats-json --id ci-stats-json --memory 64M --cpu 0.5 --pids 32 --rootfs .rootfs/busybox /bin/sh -c 'exit 7' 2>"${STATS_JSON}"
+          STATS_EC=$?
+          set -e
+          test "${STATS_EC}" -eq 7
+          python3 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+assert data["containerId"] == "ci-stats-json"
+assert data["exitCode"] == 7
+assert data["termSignal"] is None
+assert data["wallTimeUsec"] > 0
+assert data["cpu"]["usageUsec"] >= 0
+assert data["memory"]["peakBytes"] > 0
+' "${STATS_JSON}"
+          test ! -d /sys/fs/cgroup/catbox/ci-stats-json
+          rm -f "${STATS_JSON}"

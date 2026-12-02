@@ -8,6 +8,7 @@
 #include "sync.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #ifndef SYS_pivot_root
@@ -160,7 +162,10 @@ public:
     ScopedChildProcess(const ScopedChildProcess&) = delete;
     ScopedChildProcess& operator=(const ScopedChildProcess&) = delete;
 
-    int wait() {
+    int wait(std::optional<int>* term_signal_out = nullptr) {
+        if (term_signal_out != nullptr) {
+            *term_signal_out = std::nullopt;
+        }
         if (!active_) {
             throw std::runtime_error("повторный вызов waitpid() для уже завершённого процесса");
         }
@@ -182,6 +187,9 @@ public:
             return WEXITSTATUS(status);
         }
         if (WIFSIGNALED(status)) {
+            if (term_signal_out != nullptr) {
+                *term_signal_out = WTERMSIG(status);
+            }
             return 128 + WTERMSIG(status);
         }
         return 1;
@@ -687,9 +695,16 @@ void apply_no_new_privileges(bool verbose) {
     }
 }
 
-int spawn_container_process(const ContainerConfig& config, CgroupMetrics* metrics_out) {
+int spawn_container_process(
+    const ContainerConfig& config,
+    CgroupMetrics* metrics_out,
+    ContainerRunStats* stats_out
+) {
     if (metrics_out != nullptr) {
         *metrics_out = CgroupMetrics{};
+    }
+    if (stats_out != nullptr) {
+        *stats_out = ContainerRunStats{};
     }
 
     std::error_code ec;
@@ -721,6 +736,7 @@ int spawn_container_process(const ContainerConfig& config, CgroupMetrics* metric
     MmapStack stack(DEFAULT_STACK_SIZE);
     ChildContext ctx{resolved_config, sync_pipe};
 
+    const auto start_time = std::chrono::steady_clock::now();
     const int clone_flags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | SIGCHLD;
     const pid_t child_pid = ::clone(child_entrypoint, stack.top(), clone_flags, &ctx);
 
@@ -763,21 +779,67 @@ int spawn_container_process(const ContainerConfig& config, CgroupMetrics* metric
     sync_pipe.notify_proceed();
     sync_pipe.close_write();
 
-    const int exit_code = child.wait();
+    std::optional<int> term_signal;
+    const int exit_code = child.wait(&term_signal);
+    const auto end_time = std::chrono::steady_clock::now();
     signal_guard.restore();
 
-    if (metrics_out != nullptr || resolved_config.verbose) {
+    const auto raw_wall_usec = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time).count();
+    const std::uint64_t wall_time_usec = raw_wall_usec > 0
+        ? static_cast<std::uint64_t>(raw_wall_usec)
+        : std::uint64_t{0};
+
+    const bool need_stats = (stats_out != nullptr) || (resolved_config.stats_mode != StatsOutputMode::None);
+    const bool need_metrics = (metrics_out != nullptr) || resolved_config.verbose || need_stats;
+
+    CgroupMetrics collected_metrics;
+    if (need_metrics) {
         try {
-            const CgroupMetrics metrics = cgroup->collect_metrics();
+            collected_metrics = cgroup->collect_metrics();
             if (metrics_out != nullptr) {
-                *metrics_out = metrics;
+                *metrics_out = collected_metrics;
             }
-            if (resolved_config.verbose && metrics.has_any()) {
-                log_collected_metrics(metrics);
+            if (resolved_config.verbose && collected_metrics.has_any()) {
+                log_collected_metrics(collected_metrics);
             }
         } catch (const std::exception& e) {
-            if (resolved_config.verbose) {
+            if (resolved_config.verbose || resolved_config.stats_mode != StatsOutputMode::None) {
                 std::cerr << "catbox [warn]: не удалось собрать метрики cgroup v2: "
+                          << e.what() << "\n";
+            }
+        }
+    }
+
+    cgroup.reset();
+
+    if (need_stats) {
+        try {
+            ContainerRunStats run_stats;
+            run_stats.container_id = effective_id;
+            run_stats.exit_code = exit_code;
+            run_stats.term_signal = term_signal;
+            run_stats.wall_time_usec = wall_time_usec;
+            if (resolved_config.memory_limit_bytes.has_value()) {
+                const std::uint64_t page_bytes = static_cast<std::uint64_t>(get_page_size());
+                run_stats.memory_limit_bytes =
+                    (*resolved_config.memory_limit_bytes / page_bytes) * page_bytes;
+            }
+            run_stats.cpu_limit = resolved_config.cpu_limit;
+            run_stats.pids_limit = resolved_config.pids_limit;
+            run_stats.metrics = std::move(collected_metrics);
+
+            if (stats_out != nullptr) {
+                *stats_out = run_stats;
+            }
+
+            if (resolved_config.stats_mode == StatsOutputMode::Text) {
+                std::cerr << format_container_stats_text(run_stats);
+            } else if (resolved_config.stats_mode == StatsOutputMode::Json) {
+                std::cerr << format_container_stats_json(run_stats);
+            }
+        } catch (const std::exception& e) {
+            if (resolved_config.verbose || resolved_config.stats_mode != StatsOutputMode::None) {
+                std::cerr << "catbox [warn]: не удалось сформировать статистику контейнера: "
                           << e.what() << "\n";
             }
         }

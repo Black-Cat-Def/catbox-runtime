@@ -52,7 +52,7 @@ sequenceDiagram
     deactivate Container
     Supervisor->>Cgroup: Сбор метрик ресурсов (cpu.stat, memory.*, pids.*)
     Supervisor->>Cgroup: RAII rmdir(/sys/fs/cgroup/catbox/<id>)
-    Supervisor->>Supervisor: RAII-очистка стека/сигналов и возврат кода выхода
+    Supervisor->>Supervisor: RAII-очистка стека/сигналов, опциональный вывод статистики (--stats / --stats-json) и возврат кода выхода
     Supervisor-->>User: Завершение работы
 ```
 
@@ -138,6 +138,7 @@ catbox/
 ### Этап 4: Телеметрия, бенчмарки и отчет (В разработке)
 
 * **Сбор метрик ресурсов из cgroupfs v2 (`telemetry.hpp` / `telemetry.cpp`):** чтение `cpu.stat` (`usage_usec`, `user_usec`, `system_usec`, `nr_periods`, `nr_throttled`, `throttled_usec`), `memory.current`, `memory.peak`, `pids.current` и `pids.peak` с флагами `O_NOFOLLOW | O_NONBLOCK`, проверкой обычного файла через `fstat` (`S_ISREG`), защитой от переполнения `uint64_t` и ограничением размера читаемых файлов перед RAII-удалением контрольной группы (в диагностическом режиме `--verbose` метрики выводятся в `stderr`).
+* **Вывод статистики после завершения контейнера (`--stats` / `--stats-json`):** измерение времени работы контейнера (`std::chrono::steady_clock`), форматирование человекочитаемых единиц (`мкс`/`мс`/`с`, `Б`/`KiB`/`MiB`/`GiB`), расчёт процента утилизации лимита памяти, показателей троттлинга CPU и кода завершения, а также вывод сводки в текстовом виде (`--stats`) или в машиночитаемом формате JSON (`--stats-json`) в `stderr` без вмешательства в `stdout` контейнера.
 
 ---
 
@@ -195,6 +196,10 @@ catbox run --help
 
 # Запуск интерактивного шелла с собственным именем хоста, ID cgroup и лимитами памяти (64 МБ), CPU (0.5 ядра) и процессов (64)
 sudo catbox run --id mybox --memory 64M --cpu 0.5 --pids 64 --rootfs .rootfs/busybox --hostname mybox /bin/sh
+
+# Вывод сводной статистики потребления ресурсов в stderr в текстовом или JSON-формате после завершения контейнера
+sudo catbox run --stats --id mybox --memory 64M --cpu 0.5 --pids 64 --rootfs .rootfs/busybox /bin/sh -c "hostname && cat /proc/1/cgroup"
+sudo catbox run --stats-json --id mybox --memory 64M --cpu 0.5 --pids 64 --rootfs .rootfs/busybox /bin/true
 
 # Запуск контейнера напрямую из каталога OCI bundle (команда, лимиты и rootfs берутся из config.json)
 sudo catbox run --bundle ./my-bundle
@@ -262,6 +267,6 @@ drwxr-xr-x    2 root     root          4096 sys
 
 - [ ] **Этап 4: Телеметрия, бенчмарки и отчет**
   - [x] Сбор метрик ресурсов из cgroupfs (`cpu.stat`, `memory.current`, `memory.peak`, `pids.current`).
-  - [ ] Вывод статистики после завершения работы контейнера.
+  - [x] Вывод статистики после завершения работы контейнера.
   - [ ] Стресс-тестирование изоляции и лимитов.
   - [ ] Сравнение времени старта с промышленным `runc`.

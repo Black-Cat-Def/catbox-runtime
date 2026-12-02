@@ -150,6 +150,8 @@ void print_run_help() {
               << "  --cap-add <CAP|ALL>, --cap-add=<CAP|ALL>      Добавить capability в контейнер (флаг можно повторять)\n"
               << "  --no-new-privileges                           Запретить повышение привилегий (по умолчанию для --rootfs)\n"
               << "  --allow-new-privileges                        Разрешить повышение привилегий (отключает PR_SET_NO_NEW_PRIVS)\n"
+              << "  --stats                                       Вывести сводную статистику ресурсов в stderr после завершения\n"
+              << "  --stats-json                                  Вывести статистику ресурсов в формате JSON в stderr после завершения\n"
               << "  --verbose                                     Выводить диагностические сообщения рантайма в stderr\n"
               << "  --new-session                                 Создать новую сессию терминала (setsid) перед execvp\n"
               << "  --help, -h                                    Показать эту справку и выйти\n"
@@ -352,6 +354,8 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     bool has_id = false;
     bool has_no_new_privs = false;
     bool has_allow_new_privs = false;
+    bool has_stats = false;
+    bool has_stats_json = false;
     std::optional<std::uint64_t> cli_memory;
     std::optional<CpuLimit> cli_cpu;
     std::optional<std::uint64_t> cli_pids;
@@ -504,6 +508,12 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
         } else if (arg == "--allow-new-privileges") {
             has_allow_new_privs = true;
             ++i;
+        } else if (arg == "--stats") {
+            has_stats = true;
+            ++i;
+        } else if (arg == "--stats-json") {
+            has_stats_json = true;
+            ++i;
         } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "catbox: неизвестный флаг '" << arg << "'\n";
             return {ParseStatus::Error, std::nullopt};
@@ -526,6 +536,15 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
         std::cerr << "catbox: флаги --no-new-privileges и --allow-new-privileges нельзя использовать одновременно\n";
         return {ParseStatus::Error, std::nullopt};
     }
+
+    if (has_stats && has_stats_json) {
+        std::cerr << "catbox: флаги --stats и --stats-json нельзя использовать одновременно\n";
+        return {ParseStatus::Error, std::nullopt};
+    }
+
+    const StatsOutputMode selected_stats_mode = has_stats
+        ? StatsOutputMode::Text
+        : (has_stats_json ? StatsOutputMode::Json : StatsOutputMode::None);
 
     if (has_bundle) {
         try {
@@ -560,6 +579,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             }
             bundle_config.verbose = config.verbose;
             bundle_config.new_session = config.new_session;
+            bundle_config.stats_mode = selected_stats_mode;
             return {ParseStatus::Ok, std::move(bundle_config)};
         } catch (const std::exception& e) {
             const std::string_view msg = e.what();
@@ -587,6 +607,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     config.pids_limit = cli_pids;
     config.capabilities = resolve_capability_sets(std::nullopt, cap_drop_list, cap_add_list);
     config.no_new_privileges = !has_allow_new_privs;
+    config.stats_mode = selected_stats_mode;
     config.command = std::move(cli_command);
 
     return {ParseStatus::Ok, std::move(config)};
