@@ -603,8 +603,12 @@ void test_cgroup_memory_limit() {
         {
             catbox::CgroupManager cg("mem-box", false, tmp_root, false);
             const std::filesystem::path mem_max = cg.path() / "memory.max";
+            const std::filesystem::path mem_swap_max = cg.path() / "memory.swap.max";
             {
                 std::ofstream out(mem_max);
+            }
+            {
+                std::ofstream out(mem_swap_max);
             }
 
             cg.set_memory_limit(std::uint64_t{64} * 1024U * 1024U);
@@ -617,6 +621,14 @@ void test_cgroup_memory_limit() {
                 );
                 CATBOX_EXPECT(mem_text == "67108864\n");
             }
+            {
+                std::ifstream swap_in(mem_swap_max);
+                const std::string swap_text(
+                    (std::istreambuf_iterator<char>(swap_in)),
+                    std::istreambuf_iterator<char>()
+                );
+                CATBOX_EXPECT(swap_text == "0\n");
+            }
 
             const long raw_ps = ::sysconf(_SC_PAGESIZE);
             const std::uint64_t page_size = raw_ps > 0
@@ -626,6 +638,8 @@ void test_cgroup_memory_limit() {
             {
                 std::ofstream out(mem_max, std::ios::trunc);
             }
+            std::error_code swap_ec;
+            std::filesystem::remove(mem_swap_max, swap_ec);
             cg.set_memory_limit(page_size + std::uint64_t{100});
             {
                 std::ifstream mem_in(mem_max);
@@ -635,6 +649,7 @@ void test_cgroup_memory_limit() {
                 );
                 CATBOX_EXPECT(mem_text == (std::to_string(page_size) + "\n"));
             }
+            CATBOX_EXPECT(!std::filesystem::exists(mem_swap_max));
 
             bool threw_small = false;
             try {
@@ -646,6 +661,7 @@ void test_cgroup_memory_limit() {
 
             std::error_code ec;
             std::filesystem::remove(mem_max, ec);
+            std::filesystem::remove(mem_swap_max, ec);
         }
         CATBOX_EXPECT(!std::filesystem::exists(leaf_dir));
     }

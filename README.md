@@ -84,9 +84,11 @@ catbox/
 │   ├── sync.cpp               # Реализация SyncPipe с обработкой EINTR и errno
 │   └── telemetry.cpp          # Сбор и валидация метрик cpu.stat, memory.*, pids.*
 ├── tests/
-│   └── catbox_tests.cpp       # Модульные тесты (CLI, SyncPipe, CgroupManager, OCI, capabilities, телеметрия)
+│   ├── catbox_tests.cpp       # Модульные тесты (CLI, SyncPipe, CgroupManager, OCI, capabilities, телеметрия)
+│   └── stress_worker.c        # Статический C-воркер для стресс-тестов памяти, CPU, fork-бомб, IPC и безопасности
 └── scripts/
-    └── fetch_rootfs.sh        # Загрузка и SHA-256 проверка минимального rootfs (BusyBox)
+    ├── fetch_rootfs.sh        # Загрузка и SHA-256 проверка минимального rootfs (BusyBox)
+    └── stress_test.sh         # Автоматизированный набор из 17 стресс- и изоляционных тестов
 ```
 
 ---
@@ -120,7 +122,7 @@ catbox/
 * **Проверка unified hierarchy:** проверка типа ФС в `/sys/fs/cgroup` через `statfs` (`CGROUP2_SUPER_MAGIC`) для явной диагностики отсутствия cgroups v2.
 * **Делегирование контроллеров (`cgroup.subtree_control`):** автоматическое включение доступных на хосте контроллеров (`memory`, `cpu`, `pids`) по иерархии сверху вниз (`/sys/fs/cgroup` → `/sys/fs/cgroup/catbox`) и чтение `cgroup.controllers` в группе контейнера (`has_controller` / `require_controller`).
 * **Изолированная контрольная группа (`CgroupManager`):** создание `/sys/fs/cgroup/catbox/<id>` (идентификатор задаётся флагом `--id` или формируется автоматически как `cg-<PID>`) без перезаписи уже активной группы (`EEXIST`).
-* **Ограничение оперативной памяти (`--memory` → `memory.max`):** разбор суффиксов (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`), выравнивание вниз по размеру страницы ядра, проверка контроллера `memory` и запись в `memory.max`.
+* **Ограничение оперативной памяти (`--memory` → `memory.max`):** разбор суффиксов (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`), выравнивание вниз по размеру страницы ядра, проверка контроллера `memory`, запись в `memory.max` и отключение обхода лимита через swap (`memory.swap.max=0`, если поддерживается ядром).
 * **Ограничение процессорного времени (`--cpu` → `cpu.max`):** точный разбор числа ядер (минимум `0.01`, шаг `0.00001`, период `100000` мкс), проверка контроллера `cpu` и запись `<quota_us> <period_us>` в `cpu.max`.
 * **Защита от fork-бомб (`--pids` → `pids.max`):** ограничение максимального числа процессов/потоков (`1..4194304`), проверка контроллера `pids` и запись лимита в `pids.max` до привязки PID.
 * **Безопасная привязка процесса:** запись хостового PID потомка в `cgroup.procs` выполняется до разблокировки `SyncPipe`, поэтому целевая команда с момента `execvp` уже работает в условиях применённых ограничений.
@@ -139,6 +141,7 @@ catbox/
 
 * **Сбор метрик ресурсов из cgroupfs v2 (`telemetry.hpp` / `telemetry.cpp`):** чтение `cpu.stat` (`usage_usec`, `user_usec`, `system_usec`, `nr_periods`, `nr_throttled`, `throttled_usec`), `memory.current`, `memory.peak`, `pids.current` и `pids.peak` с флагами `O_NOFOLLOW | O_NONBLOCK`, проверкой обычного файла через `fstat` (`S_ISREG`), защитой от переполнения `uint64_t` и ограничением размера читаемых файлов перед RAII-удалением контрольной группы (в диагностическом режиме `--verbose` метрики выводятся в `stderr`).
 * **Вывод статистики после завершения контейнера (`--stats` / `--stats-json`):** измерение времени работы контейнера (`std::chrono::steady_clock`), форматирование человекочитаемых единиц (`мкс`/`мс`/`с`, `Б`/`KiB`/`MiB`/`GiB`), расчёт процента утилизации лимита памяти, показателей троттлинга CPU и кода завершения, а также вывод сводки в текстовом виде (`--stats`) или в машиночитаемом формате JSON (`--stats-json`) в `stderr` без вмешательства в `stdout` контейнера.
+* **Стресс-тестирование изоляции и лимитов (`scripts/stress_test.sh`, `tests/stress_worker.c`):** воспроизводимый набор из 17 проверок на реальных контейнерах (PID/UTS/Mount/IPC namespaces, гигиена FD/`env`, эскалация `SIGTERM`, срабатывание OOM-killer при `memory.max`, однопоточный и многопоточный троттлинг `cpu.max`, сдерживание fork-бомбы по `pids.max`, OCI bundle, сброс capabilities/`PR_SET_NO_NEW_PRIVS`, защита от симлинков на `/dev`/`/proc`, параллельные и серийные запуски с выгрузкой сводного JSON-отчёта `--report`).
 
 ---
 
@@ -237,6 +240,17 @@ drwxrwxrwt    2 root     root          4096 tmp
 drwxr-xr-x    2 root     root          4096 sys
 ```
 
+### 5. Стресс-тестирование изоляции и лимитов
+
+```bash
+# Справка по параметрам стресс-набора (без прав root)
+chmod +x scripts/stress_test.sh
+./scripts/stress_test.sh --help
+
+# Полный прогон 17 сценариев (16 параллельных + 30 серийных контейнеров, OOM, CPU, fork-бомба, namespaces) с JSON-отчётом
+sudo ./scripts/stress_test.sh --catbox ./build/catbox --rootfs .rootfs/busybox --report ./build/stress_report.json
+```
+
 ---
 
 ## Дорожная карта разработки (Roadmap)
@@ -268,5 +282,5 @@ drwxr-xr-x    2 root     root          4096 sys
 - [ ] **Этап 4: Телеметрия, бенчмарки и отчет**
   - [x] Сбор метрик ресурсов из cgroupfs (`cpu.stat`, `memory.current`, `memory.peak`, `pids.current`).
   - [x] Вывод статистики после завершения работы контейнера.
-  - [ ] Стресс-тестирование изоляции и лимитов.
+  - [x] Стресс-тестирование изоляции и лимитов.
   - [ ] Сравнение времени старта с промышленным `runc`.

@@ -404,6 +404,18 @@ void CgroupManager::set_memory_limit(std::uint64_t limit_bytes) const {
         std::cerr << "catbox [info]: установлен лимит памяти memory.max=" << aligned_bytes
                   << " байт (" << memory_max_path.string() << ")\n";
     }
+
+    const std::filesystem::path memory_swap_max_path = cgroup_dir_ / "memory.swap.max";
+    int swap_err = 0;
+    if (write_cgroup_file(memory_swap_max_path, "0\n", swap_err)) {
+        if (verbose_) {
+            std::cerr << "catbox [info]: отключён swap memory.swap.max=0 ("
+                      << memory_swap_max_path.string() << ")\n";
+        }
+    } else if (swap_err != ENOENT && verbose_) {
+        std::cerr << "catbox [warn]: запись лимита в \"" << memory_swap_max_path.string()
+                  << "\": " << std::strerror(swap_err) << "\n";
+    }
 }
 
 void CgroupManager::set_cpu_limit(std::uint64_t quota_us, std::uint64_t period_us) const {

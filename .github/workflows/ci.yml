@@ -100,6 +100,8 @@ jobs:
             echo "Expected non-root catbox run to fail"
             exit 1
           fi
+          chmod +x scripts/stress_test.sh
+          ./scripts/stress_test.sh --help >/dev/null
 
       - name: Fetch BusyBox rootfs
         run: |
@@ -371,3 +373,18 @@ assert data["memory"]["peakBytes"] > 0
 ' "${STATS_JSON}"
           test ! -d /sys/fs/cgroup/catbox/ci-stats-json
           rm -f "${STATS_JSON}"
+
+      - name: Stress tests (isolation and cgroups v2 limits)
+        run: |
+          chmod +x scripts/stress_test.sh
+          STRESS_REPORT="${RUNNER_TEMP}/ci_stress_report.json"
+          sudo ./scripts/stress_test.sh --catbox ./build/catbox --rootfs .rootfs/busybox --parallel 8 --seq 15 --report "${STRESS_REPORT}"
+          python3 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    r = json.load(f)
+assert r["parallelCount"] == 8, r
+assert r["sequentialCount"] == 15, r
+assert r["oom"]["exitCode"] == 137 and r["oom"]["termSignal"] == 9, r
+' "${STRESS_REPORT}"
+          sudo rm -f "${STRESS_REPORT}"
