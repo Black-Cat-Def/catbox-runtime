@@ -33,12 +33,18 @@ struct SpecParseResult {
     std::optional<SpecOptions> options;
 };
 
+struct UserSpec {
+    std::uint32_t uid = 0;
+    std::uint32_t gid = 0;
+};
+
 void print_help();
 void print_run_help();
 void print_spec_help();
 void print_version();
 bool has_root_privileges();
 bool is_valid_hostname(std::string_view hostname);
+std::optional<UserSpec> parse_user_spec(std::string_view text);
 std::optional<std::uint64_t> parse_memory_limit(std::string_view text);
 std::optional<CpuLimit> parse_cpu_limit(std::string_view text);
 std::optional<std::uint64_t> parse_pids_limit(std::string_view text);

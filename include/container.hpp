@@ -36,6 +36,8 @@ struct ContainerConfig {
     std::vector<std::string> command;
     std::vector<std::string> env;
     std::string working_dir = "/";
+    std::uint32_t uid = 0;
+    std::uint32_t gid = 0;
     bool readonly_rootfs = false;
     std::optional<OciCapabilities> capabilities;
     bool no_new_privileges = true;

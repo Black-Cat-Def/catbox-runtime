@@ -439,7 +439,8 @@ cat > "${BUNDLE_DIR}/config.json" <<EOF
     "readonly": true
   },
   "process": {
-    "args": ["/bin/sh", "-c", "pwd && echo \$OCI_STRESS && hostname && test -c /dev/null"],
+    "user": { "uid": 1000, "gid": 2000 },
+    "args": ["/bin/sh", "-c", "pwd && echo \$OCI_STRESS && hostname && id -u && id -g && test -c /dev/null"],
     "cwd": "/tmp",
     "env": ["PATH=/bin:/usr/bin", "OCI_STRESS=bundle_ok"],
     "noNewPrivileges": true
@@ -459,6 +460,8 @@ OCI_OUT="$("${CATBOX_BIN}" run --bundle "${BUNDLE_DIR}" --stats-json 2>"${OCI_JS
 printf '%s\n' "${OCI_OUT}" | grep -qx '/tmp'
 printf '%s\n' "${OCI_OUT}" | grep -qx 'bundle_ok'
 printf '%s\n' "${OCI_OUT}" | grep -qx 'oci-stress-host'
+printf '%s\n' "${OCI_OUT}" | grep -qx '1000'
+printf '%s\n' "${OCI_OUT}" | grep -qx '2000'
 python3 -c '
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
@@ -471,12 +474,13 @@ if "${CATBOX_BIN}" run --bundle "${BUNDLE_DIR}" /bin/touch /ro_probe 2>/dev/null
     echo "stress_test: запись в read-only rootfs OCI bundle неожиданно завершилась успешно" >&2
     exit 1
 fi
-OVR_HOST="$("${CATBOX_BIN}" run --bundle "${BUNDLE_DIR}" --hostname cli-override-host /bin/hostname)"
-test "${OVR_HOST}" = "cli-override-host"
+OVR_OUT="$("${CATBOX_BIN}" run --bundle "${BUNDLE_DIR}" --hostname cli-override-host --user 0:0 /bin/sh -c 'hostname && id -u && id -g')"
+printf '%s\n' "${OVR_OUT}" | grep -qx 'cli-override-host'
+printf '%s\n' "${OVR_OUT}" | grep -qx '0'
 test ! -d /sys/fs/cgroup/catbox/stress-oci-cg
-pass "13. OCI bundle, readonly rootfs, лимиты и CLI-переопределения подтверждены"
+pass "13. OCI bundle, readonly rootfs, user 1000:2000, лимиты и CLI-переопределения подтверждены"
 
-echo "=== [14/17] Capabilities, PR_SET_NO_NEW_PRIVS и /dev ==="
+echo "=== [14/17] Capabilities, PR_SET_NO_NEW_PRIVS, --user и /dev ==="
 SEC_OUT="$("${CATBOX_BIN}" run --id stress-sec --rootfs "${ROOTFS}" /bin/stress_worker sec-check)"
 echo "${SEC_OUT}"
 printf '%s\n' "${SEC_OUT}" | grep -qx 'SEC_OK'
@@ -489,10 +493,20 @@ done
 
 ALLOW_NNP="$("${CATBOX_BIN}" run --id stress-nnp0 --allow-new-privileges --rootfs "${ROOTFS}" /bin/grep '^NoNewPrivs:' /proc/1/status)"
 printf '%s\n' "${ALLOW_NNP}" | grep -Eq '^NoNewPrivs:[[:space:]]*0$'
+
+USER_OUT="$("${CATBOX_BIN}" run --id stress-user0 --user 1000:2000 --rootfs "${ROOTFS}" /bin/id)"
+echo "${USER_OUT}"
+printf '%s\n' "${USER_OUT}" | grep -q 'uid=1000'
+printf '%s\n' "${USER_OUT}" | grep -q 'gid=2000'
+if printf '%s\n' "${USER_OUT}" | grep -q 'groups=0'; then
+    echo "stress_test: обнаружена утечка дополнительной группы 0(root) при --user 1000:2000" >&2
+    exit 1
+fi
 test ! -d /sys/fs/cgroup/catbox/stress-sec
 test ! -d /sys/fs/cgroup/catbox/stress-cap0
 test ! -d /sys/fs/cgroup/catbox/stress-nnp0
-pass "14. Capabilities, PR_SET_NO_NEW_PRIVS и символьные узлы /dev подтверждены"
+test ! -d /sys/fs/cgroup/catbox/stress-user0
+pass "14. Capabilities, PR_SET_NO_NEW_PRIVS, --user 1000:2000 и /dev подтверждены"
 
 echo "=== [15/17] Защита от подмены /dev и /proc символическими ссылками ==="
 for target_dir in dev proc; do

@@ -11,8 +11,13 @@
 #if defined(__linux__) && defined(HAVE_LIBCAP)
 #include <cerrno>
 #include <cstring>
+#include <grp.h>
 #include <sys/capability.h>
 #include <sys/prctl.h>
+#include <unistd.h>
+#ifndef PR_SET_KEEPCAPS
+#define PR_SET_KEEPCAPS 8
+#endif
 #endif
 
 namespace catbox {
@@ -425,6 +430,15 @@ OciCapabilities resolve_capability_sets(
 }
 
 void apply_capabilities(const OciCapabilities& caps, bool verbose) {
+    apply_capabilities_and_user(caps, 0U, 0U, verbose);
+}
+
+void apply_capabilities_and_user(
+    const OciCapabilities& caps,
+    std::uint32_t uid,
+    std::uint32_t gid,
+    bool verbose
+) {
     validate_capability_sets(caps);
 
 #if defined(__linux__) && defined(HAVE_LIBCAP)
@@ -468,6 +482,40 @@ void apply_capabilities(const OciCapabilities& caps, bool verbose) {
         }
     }
 
+    if (uid != 0U || gid != 0U) {
+        if (::setgroups(0U, nullptr) < 0) {
+            throw std::runtime_error(
+                "setgroups(0, nullptr): " + std::string(std::strerror(errno))
+            );
+        }
+        const gid_t target_gid = static_cast<gid_t>(gid);
+        if (::setresgid(target_gid, target_gid, target_gid) < 0) {
+            throw std::runtime_error(
+                "setresgid(" + std::to_string(gid) + "): " + std::string(std::strerror(errno))
+            );
+        }
+        if (uid != 0U) {
+            if (::prctl(PR_SET_KEEPCAPS, 1UL, 0UL, 0UL, 0UL) < 0) {
+                throw std::runtime_error(
+                    "prctl(PR_SET_KEEPCAPS, 1): " + std::string(std::strerror(errno))
+                );
+            }
+            const uid_t target_uid = static_cast<uid_t>(uid);
+            if (::setresuid(target_uid, target_uid, target_uid) < 0) {
+                const int saved_errno = errno;
+                ::prctl(PR_SET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL);
+                throw std::runtime_error(
+                    "setresuid(" + std::to_string(uid) + "): " + std::string(std::strerror(saved_errno))
+                );
+            }
+            if (::prctl(PR_SET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL) < 0) {
+                throw std::runtime_error(
+                    "prctl(PR_SET_KEEPCAPS, 0): " + std::string(std::strerror(errno))
+                );
+            }
+        }
+    }
+
     ScopedCap cap_state;
     if (::cap_clear(cap_state.get()) < 0) {
         throw std::runtime_error(
@@ -506,8 +554,14 @@ void apply_capabilities(const OciCapabilities& caps, bool verbose) {
                   << ", permitted=" << caps.permitted.size()
                   << ", inheritable=" << caps.inheritable.size()
                   << ", ambient=" << caps.ambient.size() << ")\n";
+        if (uid != 0U || gid != 0U) {
+            std::cerr << "catbox [info]: установлен непривилегированный пользователь контейнера uid="
+                      << uid << " gid=" << gid << "\n";
+        }
     }
 #else
+    (void)uid;
+    (void)gid;
     (void)verbose;
     throw std::runtime_error(
         "catbox: сброс POSIX capabilities недоступен: рантайм собран без библиотеки libcap"

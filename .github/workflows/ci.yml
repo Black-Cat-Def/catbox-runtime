@@ -63,7 +63,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake pkg-config libcap-dev nlohmann-json3-dev busybox-static curl
+          sudo apt-get install -y cmake pkg-config libcap-dev nlohmann-json3-dev busybox-static curl runc crun
 
       - name: Build Release
         run: |
@@ -102,6 +102,8 @@ jobs:
           fi
           chmod +x scripts/stress_test.sh
           ./scripts/stress_test.sh --help >/dev/null
+          chmod +x scripts/benchmark_runc.sh
+          ./scripts/benchmark_runc.sh --help >/dev/null
 
       - name: Fetch BusyBox rootfs
         run: |
@@ -261,6 +263,11 @@ jobs:
           CAP_HOST="$(sudo ./build/catbox run --rootfs .rootfs/busybox --cap-drop ALL --cap-add SYS_ADMIN /bin/sh -c 'hostname cap-ok && hostname')"
           test "${CAP_HOST}" = "cap-ok"
 
+          USER_OUT="$(sudo ./build/catbox run --id ci-user-test --user 1000:2000 --rootfs .rootfs/busybox /bin/id)"
+          printf '%s\n' "${USER_OUT}" | grep -q 'uid=1000'
+          printf '%s\n' "${USER_OUT}" | grep -q 'gid=2000'
+          test ! -d /sys/fs/cgroup/catbox/ci-user-test
+
           NNP_OUT="$(sudo ./build/catbox run --verbose --rootfs .rootfs/busybox /bin/grep '^NoNewPrivs:' /proc/1/status 2>"${RUNNER_TEMP}/nnp.log")"
           printf '%s\n' "${NNP_OUT}" | grep -q '^NoNewPrivs:[[:space:]]*1$'
           grep -q 'PR_SET_NO_NEW_PRIVS=1' "${RUNNER_TEMP}/nnp.log"
@@ -388,3 +395,36 @@ assert r["sequentialCount"] == 15, r
 assert r["oom"]["exitCode"] == 137 and r["oom"]["termSignal"] == 9, r
 ' "${STRESS_REPORT}"
           sudo rm -f "${STRESS_REPORT}"
+
+      - name: Benchmark startup time (catbox vs crun vs runc)
+        run: |
+          chmod +x scripts/benchmark_runc.sh
+          BENCH_JSON="${RUNNER_TEMP}/ci_bench_report.json"
+          BENCH_MD="${RUNNER_TEMP}/ci_bench_report.md"
+          sudo ./scripts/benchmark_runc.sh \
+            --catbox ./build/catbox \
+            --rootfs .rootfs/busybox \
+            --warmup 2 \
+            --runs 10 \
+            --parallel 6 \
+            --json "${BENCH_JSON}" \
+            --markdown "${BENCH_MD}"
+          test -s "${BENCH_MD}"
+          python3 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    b = json.load(f)
+assert b["config"]["runs"] == 10, b
+assert b["config"]["parallelCount"] == 6, b
+for key in ("catbox_rootfs", "catbox_bundle", "crun_bundle", "runc_bundle"):
+    assert b["minimal"][key]["medianMs"] > 0, (key, b)
+for key in ("catbox_rootfs_limits", "catbox_bundle_limits", "crun_bundle_limits", "runc_bundle_limits"):
+    assert b["limits"][key]["medianMs"] > 0, (key, b)
+assert b["crunDefault"]["medianMs"] > 0, b
+assert b["runcDefault"]["medianMs"] > 0, b
+for rt in ("catbox", "crun", "runc"):
+    assert b["parallel"][rt]["medianWallMs"] > 0, (rt, b)
+for k, v in b["comparison"].items():
+    assert v > 0, (k, v)
+' "${BENCH_JSON}"
+          sudo rm -f "${BENCH_JSON}" "${BENCH_MD}"

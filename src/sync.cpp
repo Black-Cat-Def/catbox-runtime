@@ -80,14 +80,14 @@ void SyncPipe::notify_proceed() {
     }
 }
 
-void SyncPipe::close_read() {
+void SyncPipe::close_read() noexcept {
     if (fds_[0] != -1) {
         ::close(fds_[0]);
         fds_[0] = -1;
     }
 }
 
-void SyncPipe::close_write() {
+void SyncPipe::close_write() noexcept {
     if (fds_[1] != -1) {
         ::close(fds_[1]);
         fds_[1] = -1;

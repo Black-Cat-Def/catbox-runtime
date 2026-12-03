@@ -46,8 +46,19 @@ bool contains_controller(const std::vector<std::string>& list, std::string_view 
 
 std::optional<std::string> read_cgroup_file(const std::filesystem::path& file_path, int& err_out) {
     err_out = 0;
-    const int fd = ::open(file_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
+    int open_flags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    open_flags |= O_NOFOLLOW;
+#endif
+    int fd = -1;
+    while (true) {
+        fd = ::open(file_path.c_str(), open_flags);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
         err_out = errno;
         return std::nullopt;
     }
@@ -81,8 +92,19 @@ std::optional<std::string> read_cgroup_file(const std::filesystem::path& file_pa
 
 bool write_cgroup_file(const std::filesystem::path& file_path, std::string_view payload, int& err_out) {
     err_out = 0;
-    const int fd = ::open(file_path.c_str(), O_WRONLY | O_CLOEXEC);
-    if (fd < 0) {
+    int open_flags = O_WRONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    open_flags |= O_NOFOLLOW;
+#endif
+    int fd = -1;
+    while (true) {
+        fd = ::open(file_path.c_str(), open_flags);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
         err_out = errno;
         return false;
     }
@@ -184,11 +206,14 @@ std::string join_controllers(const std::vector<std::string>& list) {
 }
 
 std::uint64_t get_cgroup_page_size() noexcept {
-    const long page_size = ::sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) {
-        return 4096U;
-    }
-    return static_cast<std::uint64_t>(page_size);
+    static const std::uint64_t cached = []() noexcept {
+        const long page_size = ::sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) {
+            return std::uint64_t{4096};
+        }
+        return static_cast<std::uint64_t>(page_size);
+    }();
+    return cached;
 }
 
 }
@@ -319,24 +344,48 @@ void CgroupManager::delegate_controllers(
     const std::filesystem::path& mount_root,
     bool verify_cgroup2_fs
 ) {
-    enable_controllers_in_dir(mount_root, verbose_, nullptr);
-
-    if (::mkdir(parent_dir_.c_str(), 0755U) < 0 && errno != EEXIST) {
-        throw std::runtime_error(
-            "mkdir(\"" + parent_dir_.string() + "\"): " + std::strerror(errno)
-        );
-    }
-
-    std::vector<std::string> parent_enabled;
-    enable_controllers_in_dir(parent_dir_, verbose_, &parent_enabled);
-
-    if (::mkdir(cgroup_dir_.c_str(), 0755U) < 0) {
+    if (::mkdir(cgroup_dir_.c_str(), 0755U) == 0) {
+        active_ = true;
+        int leaf_err = 0;
+        const std::optional<std::string> leaf_raw =
+            read_cgroup_file(cgroup_dir_ / "cgroup.controllers", leaf_err);
+        if (leaf_raw.has_value()) {
+            std::vector<std::string> fast_controllers = parse_cgroup_controllers(*leaf_raw);
+            if (contains_controller(fast_controllers, "memory") &&
+                contains_controller(fast_controllers, "cpu") &&
+                contains_controller(fast_controllers, "pids")) {
+                controllers_ = std::move(fast_controllers);
+                return;
+            }
+        }
+    } else if (errno != ENOENT) {
         throw std::runtime_error(
             "mkdir(\"" + cgroup_dir_.string() + "\"): " + std::strerror(errno)
         );
     }
 
-    active_ = true;
+    enable_controllers_in_dir(mount_root, verbose_, nullptr);
+
+    std::vector<std::string> parent_enabled;
+    if (!active_) {
+        if (::mkdir(parent_dir_.c_str(), 0755U) < 0 && errno != EEXIST) {
+            throw std::runtime_error(
+                "mkdir(\"" + parent_dir_.string() + "\"): " + std::strerror(errno)
+            );
+        }
+
+        enable_controllers_in_dir(parent_dir_, verbose_, &parent_enabled);
+
+        if (::mkdir(cgroup_dir_.c_str(), 0755U) < 0) {
+            throw std::runtime_error(
+                "mkdir(\"" + cgroup_dir_.string() + "\"): " + std::strerror(errno)
+            );
+        }
+
+        active_ = true;
+    } else {
+        enable_controllers_in_dir(parent_dir_, verbose_, &parent_enabled);
+    }
 
     int leaf_err = 0;
     const std::optional<std::string> leaf_raw = read_cgroup_file(cgroup_dir_ / "cgroup.controllers", leaf_err);
@@ -513,9 +562,8 @@ void CgroupManager::cleanup() noexcept {
 
     bool removed = false;
     int last_errno = 0;
-    const struct timespec delay{0, 2000000L};
 
-    for (int attempt = 0; attempt < 50; ++attempt) {
+    for (int attempt = 0; attempt < 66; ++attempt) {
         if (::rmdir(cgroup_dir_.c_str()) == 0) {
             removed = true;
             break;
@@ -528,6 +576,15 @@ void CgroupManager::cleanup() noexcept {
         if (last_errno != EBUSY) {
             break;
         }
+        long wait_ns = 2000000L;
+        if (attempt < 4) {
+            wait_ns = 50000L;
+        } else if (attempt < 8) {
+            wait_ns = 200000L;
+        } else if (attempt < 16) {
+            wait_ns = 500000L;
+        }
+        const struct timespec delay{0, wait_ns};
         ::nanosleep(&delay, nullptr);
     }
 

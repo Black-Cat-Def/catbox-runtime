@@ -117,6 +117,8 @@ void test_hostname_validation() {
     CATBOX_EXPECT(!catbox::is_valid_hostname(".leading"));
     CATBOX_EXPECT(!catbox::is_valid_hostname("trailing."));
     CATBOX_EXPECT(!catbox::is_valid_hostname("double..dot"));
+    CATBOX_EXPECT(!catbox::is_valid_hostname("a.-b"));
+    CATBOX_EXPECT(!catbox::is_valid_hostname("a-.b"));
     CATBOX_EXPECT(!catbox::is_valid_hostname("bad_name"));
     CATBOX_EXPECT(!catbox::is_valid_hostname("bad name"));
     CATBOX_EXPECT(!catbox::is_valid_hostname("bad/name"));
@@ -245,6 +247,71 @@ void test_pids_limit_parsing() {
     CATBOX_EXPECT(!catbox::parse_pids_limit("99999999999999999999").has_value());
 }
 
+void test_user_spec_parsing() {
+    {
+        const std::optional<catbox::UserSpec> u = catbox::parse_user_spec("0");
+        CATBOX_EXPECT(u.has_value() && u->uid == 0U && u->gid == 0U);
+    }
+    {
+        const std::optional<catbox::UserSpec> u = catbox::parse_user_spec("1000");
+        CATBOX_EXPECT(u.has_value() && u->uid == 1000U && u->gid == 1000U);
+    }
+    {
+        const std::optional<catbox::UserSpec> u = catbox::parse_user_spec("1000:2000");
+        CATBOX_EXPECT(u.has_value() && u->uid == 1000U && u->gid == 2000U);
+    }
+    {
+        const std::optional<catbox::UserSpec> u = catbox::parse_user_spec("4294967295:4294967294");
+        CATBOX_EXPECT(u.has_value() && u->uid == 4294967295U && u->gid == 4294967294U);
+    }
+
+    CATBOX_EXPECT(!catbox::parse_user_spec("").has_value());
+    CATBOX_EXPECT(!catbox::parse_user_spec(":1000").has_value());
+    CATBOX_EXPECT(!catbox::parse_user_spec("1000:").has_value());
+    CATBOX_EXPECT(!catbox::parse_user_spec("1000:2000:3000").has_value());
+    CATBOX_EXPECT(!catbox::parse_user_spec("-1").has_value());
+    CATBOX_EXPECT(!catbox::parse_user_spec("root").has_value());
+    CATBOX_EXPECT(!catbox::parse_user_spec("4294967296").has_value());
+    CATBOX_EXPECT(!catbox::parse_user_spec("1:4294967296").has_value());
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--rootfs", "/tmp/r", "--user", "1000:2000", "/bin/id"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value());
+        if (res.config.has_value()) {
+            CATBOX_EXPECT(res.config->uid == 1000U);
+            CATBOX_EXPECT(res.config->gid == 2000U);
+        }
+    }
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--rootfs", "/tmp/r", "-u", "1500", "/bin/id"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value());
+        if (res.config.has_value()) {
+            CATBOX_EXPECT(res.config->uid == 1500U);
+            CATBOX_EXPECT(res.config->gid == 1500U);
+        }
+    }
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--rootfs", "/tmp/r", "--user=500:600", "/bin/id"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value());
+        if (res.config.has_value()) {
+            CATBOX_EXPECT(res.config->uid == 500U);
+            CATBOX_EXPECT(res.config->gid == 600U);
+        }
+    }
+}
+
 void test_cli_parsing_valid() {
     {
         const std::vector<std::string_view> args{
@@ -363,6 +430,11 @@ void test_cli_parsing_errors() {
         {"catbox", "run", "--rootfs", "/tmp/r", "--pids", "-5", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--pids", "abc", "/bin/sh"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--unknown-flag", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--user"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "-u"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--user=", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--user", "bad:user", "/bin/sh"},
+        {"catbox", "run", "--rootfs", "/tmp/r", "--", ""},
         {"catbox", "run", "--rootfs", "/tmp/r"},
         {"catbox", "run", "--rootfs", "/tmp/r", "--"},
     };
@@ -484,6 +556,17 @@ void test_cgroup_manager() {
         CATBOX_EXPECT(threw_duplicate);
 
         std::error_code ec;
+        std::filesystem::remove(procs_file, ec);
+
+        std::filesystem::create_symlink(tmp_root / "outside_target", procs_file, ec);
+        bool threw_symlink = false;
+        try {
+            cg.attach_process(4242);
+        } catch (const std::runtime_error&) {
+            threw_symlink = true;
+        }
+        CATBOX_EXPECT(threw_symlink);
+        CATBOX_EXPECT(!std::filesystem::exists(tmp_root / "outside_target"));
         std::filesystem::remove(procs_file, ec);
     }
 
@@ -1231,6 +1314,11 @@ void test_oci_spec_parsing_errors() {
     CATBOX_EXPECT(expect_parse_oci_throws(R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"resources":{"pids":{"limit":0}}}})"));
     CATBOX_EXPECT(expect_parse_oci_throws(R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"resources":{"pids":{"limit":-2}}}})"));
     CATBOX_EXPECT(expect_parse_oci_throws(R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"resources":{"pids":{"limit":4194305}}}})"));
+
+    CATBOX_EXPECT(expect_parse_oci_throws(R"({"ociVersion":"1.0.2","hostname":"a\u0000b","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]}})"));
+    CATBOX_EXPECT(expect_parse_oci_throws(R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh","x\u0000y"]}})"));
+    CATBOX_EXPECT(expect_parse_oci_throws(R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"mounts":[{"destination":"/proc\u0000bad","type":"proc","source":"proc"}]})"));
+    CATBOX_EXPECT(expect_parse_oci_throws(R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"cgroupsPath":"/catbox/id\u0000bad"}})"));
 }
 
 void test_oci_spec_file_io() {
@@ -1464,6 +1552,7 @@ void test_oci_bundle_to_container_config() {
         spec.process.args = {"/bin/sh", "-c", "pwd"};
         spec.process.env = {"PATH=/bin", "FOO=bar"};
         spec.process.cwd = "/app";
+        spec.process.user = {1000U, 2000U};
         spec.process.no_new_privileges = false;
         spec.linux_config.cgroups_path = "/catbox/web-01";
         catbox::OciLinuxResources res;
@@ -1480,6 +1569,8 @@ void test_oci_bundle_to_container_config() {
         CATBOX_EXPECT(cfg.command == (std::vector<std::string>{"/bin/sh", "-c", "pwd"}));
         CATBOX_EXPECT(cfg.env == (std::vector<std::string>{"PATH=/bin", "FOO=bar"}));
         CATBOX_EXPECT(cfg.working_dir == "/app");
+        CATBOX_EXPECT(cfg.uid == 1000U);
+        CATBOX_EXPECT(cfg.gid == 2000U);
         CATBOX_EXPECT(cfg.container_id == "web-01");
         CATBOX_EXPECT(cfg.memory_limit_bytes == std::uint64_t{67108864});
         CATBOX_EXPECT(cfg.cpu_limit.has_value());
@@ -1649,7 +1740,7 @@ void test_run_cli_bundle_parsing() {
     {
         const std::vector<std::string_view> args{
             "catbox", "run", "--bundle", bundle_str, "--hostname", "override-box",
-            "--id", "override-id", "--memory", "64M", "--cpu", "0.5", "--pids", "64",
+            "--id", "override-id", "--user", "1001:2002", "--memory", "64M", "--cpu", "0.5", "--pids", "64",
             "--verbose", "--new-session", "--", "/bin/echo", "hi"
         };
         const catbox::ParseResult parsed = catbox::parse_run_args(args);
@@ -1659,6 +1750,8 @@ void test_run_cli_bundle_parsing() {
             CATBOX_EXPECT(std::filesystem::path(parsed.config->rootfs_path) == (bundle_dir / "rootfs").lexically_normal());
             CATBOX_EXPECT(parsed.config->env == (std::vector<std::string>{"PATH=/bin", "APP=ok"}));
             CATBOX_EXPECT(parsed.config->working_dir == "/tmp");
+            CATBOX_EXPECT(parsed.config->uid == 1001U);
+            CATBOX_EXPECT(parsed.config->gid == 2002U);
             CATBOX_EXPECT(parsed.config->readonly_rootfs);
             CATBOX_EXPECT(parsed.config->hostname == "override-box");
             CATBOX_EXPECT(parsed.config->container_id == "override-id");
@@ -2600,6 +2693,7 @@ int main() {
     test_memory_limit_parsing();
     test_cpu_limit_parsing();
     test_pids_limit_parsing();
+    test_user_spec_parsing();
     test_cli_parsing_valid();
     test_cli_parsing_errors();
     test_sync_pipe();

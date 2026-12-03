@@ -1,6 +1,7 @@
 #pragma once
 
 #include "container.hpp"
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -21,5 +22,11 @@ OciCapabilities resolve_capability_sets(
 );
 void validate_capability_sets(const OciCapabilities& caps);
 void apply_capabilities(const OciCapabilities& caps, bool verbose = false);
+void apply_capabilities_and_user(
+    const OciCapabilities& caps,
+    std::uint32_t uid,
+    std::uint32_t gid,
+    bool verbose = false
+);
 
 }

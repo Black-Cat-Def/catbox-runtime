@@ -11,13 +11,15 @@
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
-#include <filesystem>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sched.h>
 #include <stdexcept>
@@ -58,7 +60,36 @@ namespace catbox {
 
 namespace {
 
-constexpr std::size_t DEFAULT_STACK_SIZE = 4U * 1024U * 1024U;
+constexpr std::size_t DEFAULT_STACK_SIZE = 256U * 1024U;
+
+constexpr DeviceNodeSpec kDefaultDevNodes[] = {
+    {"null", 1U, 3U, 0666U},
+    {"zero", 1U, 5U, 0666U},
+    {"full", 1U, 7U, 0666U},
+    {"random", 1U, 8U, 0666U},
+    {"urandom", 1U, 9U, 0666U},
+    {"tty", 5U, 0U, 0666U},
+};
+
+struct CFreeDeleter {
+    void operator()(char* ptr) const noexcept {
+        std::free(ptr);
+    }
+};
+
+class ScopedUmask {
+public:
+    explicit ScopedUmask(mode_t mask) noexcept : previous_(::umask(mask)) {}
+    ~ScopedUmask() {
+        ::umask(previous_);
+    }
+
+    ScopedUmask(const ScopedUmask&) = delete;
+    ScopedUmask& operator=(const ScopedUmask&) = delete;
+
+private:
+    mode_t previous_;
+};
 
 volatile sig_atomic_t g_child_pid = -1;
 volatile sig_atomic_t g_term_signals = 0;
@@ -88,11 +119,14 @@ struct ChildContext {
 };
 
 std::size_t get_page_size() noexcept {
-    const long page_size = ::sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) {
-        return 4096U;
-    }
-    return static_cast<std::size_t>(page_size);
+    static const std::size_t cached = []() noexcept {
+        const long page_size = ::sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) {
+            return std::size_t{4096};
+        }
+        return static_cast<std::size_t>(page_size);
+    }();
+    return cached;
 }
 
 class MmapStack {
@@ -155,6 +189,7 @@ public:
             int status = 0;
             while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
             }
+            g_child_pid = -1;
             active_ = false;
         }
     }
@@ -181,6 +216,7 @@ public:
             );
         }
 
+        g_child_pid = -1;
         active_ = false;
 
         if (WIFEXITED(status)) {
@@ -314,20 +350,23 @@ void setup_dev_filesystem(bool verbose) {
         );
     }
 
-    const std::vector<DeviceNodeSpec> nodes = default_dev_nodes();
-    for (const DeviceNodeSpec& node : nodes) {
-        const std::string node_path = std::string("/dev/") + node.name;
-        const mode_t node_mode = static_cast<mode_t>(S_IFCHR) | static_cast<mode_t>(node.mode);
-        const dev_t dev_num = makedev(node.major, node.minor);
-        if (::mknod(node_path.c_str(), node_mode, dev_num) < 0) {
-            throw std::runtime_error(
-                "mknod(\"" + node_path + "\"): " + std::string(std::strerror(errno))
-            );
-        }
-        if (::chmod(node_path.c_str(), static_cast<mode_t>(node.mode)) < 0) {
-            throw std::runtime_error(
-                "chmod(\"" + node_path + "\"): " + std::string(std::strerror(errno))
-            );
+    {
+        ScopedUmask zero_umask(0);
+        for (const DeviceNodeSpec& node : kDefaultDevNodes) {
+            char node_path[32];
+            const int written = std::snprintf(node_path, sizeof(node_path), "/dev/%s", node.name);
+            if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(node_path)) {
+                throw std::runtime_error(
+                    std::string("слишком длинное имя узла устройства '/dev/") + node.name + "'"
+                );
+            }
+            const mode_t node_mode = static_cast<mode_t>(S_IFCHR) | static_cast<mode_t>(node.mode);
+            const dev_t dev_num = makedev(node.major, node.minor);
+            if (::mknod(node_path, node_mode, dev_num) < 0) {
+                throw std::runtime_error(
+                    std::string("mknod(\"") + node_path + "\"): " + std::strerror(errno)
+                );
+            }
         }
     }
 
@@ -508,7 +547,7 @@ void close_extra_fds() {
     }
 }
 
-void sanitize_environment(const std::vector<std::string>& custom_env) {
+void sanitize_environment(const std::vector<std::string>& custom_env, std::uint32_t uid) {
     if (!custom_env.empty()) {
         if (::clearenv() != 0) {
             throw std::runtime_error("clearenv() вернул ошибку при очистке окружения процесса");
@@ -538,14 +577,17 @@ void sanitize_environment(const std::vector<std::string>& custom_env) {
         throw std::runtime_error("clearenv() вернул ошибку при очистке окружения процесса");
     }
 
+    const char* default_home = (uid == 0U) ? "/root" : "/";
+    const char* default_user = (uid == 0U) ? "root" : "container";
+
     const struct {
         const char* name;
         const char* value;
     } env_vars[] = {
         {"PATH", "/bin:/usr/bin:/sbin:/usr/sbin"},
-        {"HOME", "/root"},
-        {"USER", "root"},
-        {"LOGNAME", "root"},
+        {"HOME", default_home},
+        {"USER", default_user},
+        {"LOGNAME", default_user},
         {"TERM", term.c_str()},
     };
 
@@ -611,12 +653,12 @@ int child_entrypoint(void* arg) {
             }
         }
         close_extra_fds();
-        sanitize_environment(ctx->config.env);
+        sanitize_environment(ctx->config.env, ctx->config.uid);
 
         const OciCapabilities effective_caps = ctx->config.capabilities.has_value()
             ? *ctx->config.capabilities
             : default_oci_capabilities();
-        apply_capabilities(effective_caps, ctx->config.verbose);
+        apply_capabilities_and_user(effective_caps, ctx->config.uid, ctx->config.gid, ctx->config.verbose);
 
         if (ctx->config.no_new_privileges) {
             apply_no_new_privileges(ctx->config.verbose);
@@ -674,14 +716,10 @@ void log_collected_metrics(const CgroupMetrics& metrics) {
 }
 
 std::vector<DeviceNodeSpec> default_dev_nodes() {
-    return {
-        {"null", 1U, 3U, 0666U},
-        {"zero", 1U, 5U, 0666U},
-        {"full", 1U, 7U, 0666U},
-        {"random", 1U, 8U, 0666U},
-        {"urandom", 1U, 9U, 0666U},
-        {"tty", 5U, 0U, 0666U},
-    };
+    return std::vector<DeviceNodeSpec>(
+        kDefaultDevNodes,
+        kDefaultDevNodes + sizeof(kDefaultDevNodes) / sizeof(kDefaultDevNodes[0])
+    );
 }
 
 void apply_no_new_privileges(bool verbose) {
@@ -707,30 +745,40 @@ int spawn_container_process(
         *stats_out = ContainerRunStats{};
     }
 
-    std::error_code ec;
-    if (!std::filesystem::exists(config.rootfs_path, ec)) {
-        throw std::runtime_error("путь rootfs не существует: " + config.rootfs_path);
-    }
-
-    const std::filesystem::path canonical_rootfs = std::filesystem::canonical(config.rootfs_path, ec);
-    if (ec) {
+    std::unique_ptr<char, CFreeDeleter> resolved_raw(::realpath(config.rootfs_path.c_str(), nullptr));
+    if (!resolved_raw) {
+        const int err = errno;
+        if (err == ENOENT) {
+            throw std::runtime_error("путь rootfs не существует: " + config.rootfs_path);
+        }
+        if (err == ENOTDIR) {
+            throw std::runtime_error("путь rootfs не является каталогом: " + config.rootfs_path);
+        }
         throw std::runtime_error(
-            "canonical(\"" + config.rootfs_path + "\"): " + ec.message()
+            "realpath(\"" + config.rootfs_path + "\"): " + std::string(std::strerror(err))
         );
     }
 
-    if (!std::filesystem::is_directory(canonical_rootfs, ec)) {
+    const std::string canonical_rootfs(resolved_raw.get());
+    resolved_raw.reset();
+
+    struct stat rootfs_st{};
+    if (::stat(canonical_rootfs.c_str(), &rootfs_st) < 0) {
         throw std::runtime_error(
-            "путь rootfs не является каталогом: " + canonical_rootfs.string()
+            "stat(\"" + canonical_rootfs + "\"): " + std::string(std::strerror(errno))
         );
     }
-
-    if (canonical_rootfs == std::filesystem::path("/")) {
+    if (!S_ISDIR(rootfs_st.st_mode)) {
+        throw std::runtime_error(
+            "путь rootfs не является каталогом: " + canonical_rootfs
+        );
+    }
+    if (canonical_rootfs == "/") {
         throw std::runtime_error("корневой каталог хоста '/' не может использоваться в качестве rootfs");
     }
 
     ContainerConfig resolved_config = config;
-    resolved_config.rootfs_path = canonical_rootfs.string();
+    resolved_config.rootfs_path = canonical_rootfs;
 
     SyncPipe sync_pipe;
     MmapStack stack(DEFAULT_STACK_SIZE);

@@ -14,8 +14,8 @@ public:
 
     void wait_proceed();
     void notify_proceed();
-    void close_read();
-    void close_write();
+    void close_read() noexcept;
+    void close_write() noexcept;
 
     int read_fd() const noexcept {
         return fds_[0];

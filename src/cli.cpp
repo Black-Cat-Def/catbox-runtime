@@ -119,6 +119,24 @@ bool parse_cap_list_option(
     return true;
 }
 
+std::optional<std::uint32_t> parse_u32_decimal(std::string_view part) noexcept {
+    if (part.empty()) {
+        return std::nullopt;
+    }
+    constexpr std::uint64_t kMaxU32 = std::numeric_limits<std::uint32_t>::max();
+    std::uint64_t value = 0;
+    for (const char ch : part) {
+        if (ch < '0' || ch > '9') {
+            return std::nullopt;
+        }
+        value = value * 10U + static_cast<std::uint64_t>(ch - '0');
+        if (value > kMaxU32) {
+            return std::nullopt;
+        }
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
 }
 
 void print_help() {
@@ -143,6 +161,7 @@ void print_run_help() {
               << "Опции:\n"
               << "  --id <ID>, --id=<ID>                          Идентификатор контейнера и группы cgroups v2 (по умолчанию: cg-<PID>)\n"
               << "  --hostname <NAME>, --hostname=<NAME>          Имя хоста в UTS-пространстве имён (по умолчанию: catbox)\n"
+              << "  --user <UID[:GID]>, -u <UID[:GID]>            Числовые UID и GID процесса контейнера (по умолчанию: 0:0)\n"
               << "  --memory <LIMIT>, --memory=<LIMIT>            Лимит оперативной памяти memory.max (например: 64M, 512MiB, 1G)\n"
               << "  --cpu <CORES>, --cpu=<CORES>                  Лимит процессорного времени cpu.max в ядрах (например: 0.5, 1, 2.5)\n"
               << "  --pids <COUNT>, --pids=<COUNT>                Максимальное число процессов/потоков pids.max (1..4194304)\n"
@@ -193,13 +212,36 @@ bool is_valid_hostname(std::string_view hostname) {
         if (!is_hostname_char(ch)) {
             return false;
         }
-        if (ch == '.' && prev == '.') {
+        if ((ch == '.' && prev == '.') ||
+            (ch == '-' && prev == '.') ||
+            (ch == '.' && prev == '-')) {
             return false;
         }
         prev = ch;
     }
 
     return true;
+}
+
+std::optional<UserSpec> parse_user_spec(std::string_view text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    const std::size_t colon_pos = text.find(':');
+    if (colon_pos == std::string_view::npos) {
+        const std::optional<std::uint32_t> uid = parse_u32_decimal(text);
+        if (!uid.has_value()) {
+            return std::nullopt;
+        }
+        return UserSpec{*uid, *uid};
+    }
+
+    const std::optional<std::uint32_t> uid = parse_u32_decimal(text.substr(0, colon_pos));
+    const std::optional<std::uint32_t> gid = parse_u32_decimal(text.substr(colon_pos + 1U));
+    if (!uid.has_value() || !gid.has_value()) {
+        return std::nullopt;
+    }
+    return UserSpec{*uid, *gid};
 }
 
 std::optional<std::uint64_t> parse_memory_limit(std::string_view text) {
@@ -356,6 +398,7 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     bool has_allow_new_privs = false;
     bool has_stats = false;
     bool has_stats_json = false;
+    std::optional<UserSpec> cli_user;
     std::optional<std::uint64_t> cli_memory;
     std::optional<CpuLimit> cli_cpu;
     std::optional<std::uint64_t> cli_pids;
@@ -433,6 +476,21 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             }
             config.container_id = std::string(value);
             has_id = true;
+            continue;
+        }
+
+        match = parse_short_or_long_option(args, i, "--user", "--user=", "-u", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            const std::optional<UserSpec> parsed_user = parse_user_spec(value);
+            if (!parsed_user.has_value()) {
+                std::cerr << "catbox: недопустимый формат пользователя '" << value
+                          << "' (ожидается UID или UID:GID)\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            cli_user = parsed_user;
             continue;
         }
 
@@ -527,6 +585,11 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
         ++i;
     }
 
+    if (!cli_command.empty() && cli_command[0].empty()) {
+        std::cerr << "catbox: исполняемый файл команды контейнера не может быть пустой строкой\n";
+        return {ParseStatus::Error, std::nullopt};
+    }
+
     if (has_bundle && has_rootfs) {
         std::cerr << "catbox: флаги --bundle и --rootfs нельзя использовать одновременно\n";
         return {ParseStatus::Error, std::nullopt};
@@ -554,6 +617,10 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             }
             if (has_id) {
                 bundle_config.container_id = config.container_id;
+            }
+            if (cli_user.has_value()) {
+                bundle_config.uid = cli_user->uid;
+                bundle_config.gid = cli_user->gid;
             }
             if (cli_memory.has_value()) {
                 bundle_config.memory_limit_bytes = cli_memory;
@@ -605,6 +672,10 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     config.memory_limit_bytes = cli_memory;
     config.cpu_limit = cli_cpu;
     config.pids_limit = cli_pids;
+    if (cli_user.has_value()) {
+        config.uid = cli_user->uid;
+        config.gid = cli_user->gid;
+    }
     config.capabilities = resolve_capability_sets(std::nullopt, cap_drop_list, cap_add_list);
     config.no_new_privileges = !has_allow_new_privs;
     config.stats_mode = selected_stats_mode;

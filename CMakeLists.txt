@@ -98,6 +98,21 @@ include(GNUInstallDirs)
 install(TARGETS catbox DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 option(CATBOX_BUILD_TESTS "Build unit tests" ON)
+option(CATBOX_ENABLE_LTO "Enable IPO/LTO for Release builds" ON)
+
+if (CATBOX_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT CATBOX_IPO_SUPPORTED OUTPUT CATBOX_IPO_ERROR)
+    if (CATBOX_IPO_SUPPORTED)
+        set_target_properties(catbox_core catbox PROPERTIES
+            INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE
+            INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL TRUE
+        )
+    else()
+        message(STATUS "IPO/LTO is not supported: ${CATBOX_IPO_ERROR}")
+    endif()
+endif()
+
 if (CATBOX_BUILD_TESTS)
     enable_testing()
     add_executable(catbox_tests tests/catbox_tests.cpp)

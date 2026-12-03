@@ -63,7 +63,14 @@ bool is_valid_oci_version(std::string_view version) {
     return true;
 }
 
+bool contains_nul(std::string_view text) noexcept {
+    return text.find('\0') != std::string_view::npos;
+}
+
 bool is_valid_env_entry(std::string_view entry) {
+    if (contains_nul(entry)) {
+        return false;
+    }
     const std::size_t eq_pos = entry.find('=');
     return eq_pos != std::string_view::npos && eq_pos > 0;
 }
@@ -87,25 +94,31 @@ void validate_oci_spec(const OciSpec& spec) {
         );
     }
 
-    if (!is_valid_hostname(spec.hostname)) {
+    if (!is_valid_hostname(spec.hostname) || contains_nul(spec.hostname)) {
         throw std::runtime_error(
             "catbox: недопустимое имя хоста в OCI-спецификации: '" + spec.hostname + "'"
         );
     }
 
-    if (spec.root.path.empty()) {
-        throw std::runtime_error("catbox: поле root.path в OCI-спецификации не может быть пустым");
+    if (spec.root.path.empty() || contains_nul(spec.root.path)) {
+        throw std::runtime_error("catbox: поле root.path в OCI-спецификации некорректно или пусто");
     }
 
     if (spec.process.args.empty()) {
         throw std::runtime_error("catbox: поле process.args в OCI-спецификации не может быть пустым");
     }
 
+    for (const std::string& arg : spec.process.args) {
+        if (contains_nul(arg)) {
+            throw std::runtime_error("catbox: аргумент в process.args содержит нулевой байт");
+        }
+    }
+
     if (spec.process.args[0].empty()) {
         throw std::runtime_error("catbox: process.args[0] в OCI-спецификации не может быть пустой строкой");
     }
 
-    if (spec.process.cwd.empty() || spec.process.cwd.front() != '/') {
+    if (spec.process.cwd.empty() || spec.process.cwd.front() != '/' || contains_nul(spec.process.cwd)) {
         throw std::runtime_error(
             "catbox: поле process.cwd в OCI-спецификации должно быть абсолютным путём ('" +
             spec.process.cwd + "')"
@@ -126,16 +139,31 @@ void validate_oci_spec(const OciSpec& spec) {
     }
 
     for (const OciMount& mount_entry : spec.mounts) {
-        if (mount_entry.destination.empty() || mount_entry.destination.front() != '/') {
+        if (mount_entry.destination.empty() ||
+            mount_entry.destination.front() != '/' ||
+            contains_nul(mount_entry.destination) ||
+            contains_nul(mount_entry.type) ||
+            contains_nul(mount_entry.source)) {
             throw std::runtime_error(
-                "catbox: поле mounts[].destination в OCI-спецификации должно быть абсолютным путём ('" +
+                "catbox: поле mounts[] в OCI-спецификации некорректно ('" +
                 mount_entry.destination + "')"
             );
         }
+        for (const std::string& opt : mount_entry.options) {
+            if (contains_nul(opt)) {
+                throw std::runtime_error("catbox: параметр mounts[].options содержит нулевой байт");
+            }
+        }
+    }
+
+    if (contains_nul(spec.linux_config.cgroups_path)) {
+        throw std::runtime_error("catbox: поле linux.cgroupsPath содержит нулевой байт");
     }
 
     for (const OciNamespace& ns_entry : spec.linux_config.namespaces) {
-        if (!is_valid_linux_namespace_type(ns_entry.type)) {
+        if (contains_nul(ns_entry.type) ||
+            contains_nul(ns_entry.path) ||
+            !is_valid_linux_namespace_type(ns_entry.type)) {
             throw std::runtime_error(
                 "catbox: неизвестный тип пространства имён в linux.namespaces: '" +
                 ns_entry.type + "'"
@@ -831,6 +859,8 @@ ContainerConfig container_config_from_oci_spec(const OciSpec& spec, const std::f
     config.command = spec.process.args;
     config.env = spec.process.env;
     config.working_dir = spec.process.cwd;
+    config.uid = spec.process.user.uid;
+    config.gid = spec.process.user.gid;
     config.readonly_rootfs = spec.root.readonly;
     config.capabilities = spec.process.capabilities.has_value()
         ? spec.process.capabilities
