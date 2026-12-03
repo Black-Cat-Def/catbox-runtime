@@ -98,20 +98,6 @@ include(GNUInstallDirs)
 install(TARGETS catbox DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 option(CATBOX_BUILD_TESTS "Build unit tests" ON)
-option(CATBOX_ENABLE_LTO "Enable IPO/LTO for Release builds" ON)
-
-if (CATBOX_ENABLE_LTO)
-    include(CheckIPOSupported)
-    check_ipo_supported(RESULT CATBOX_IPO_SUPPORTED OUTPUT CATBOX_IPO_ERROR)
-    if (CATBOX_IPO_SUPPORTED)
-        set_target_properties(catbox_core catbox PROPERTIES
-            INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE
-            INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL TRUE
-        )
-    else()
-        message(STATUS "IPO/LTO is not supported: ${CATBOX_IPO_ERROR}")
-    endif()
-endif()
 
 if (CATBOX_BUILD_TESTS)
     enable_testing()
@@ -119,4 +105,23 @@ if (CATBOX_BUILD_TESTS)
     target_link_libraries(catbox_tests PRIVATE catbox_core)
     target_compile_options(catbox_tests PRIVATE ${CATBOX_WARNING_FLAGS})
     add_test(NAME catbox_unit_tests COMMAND catbox_tests)
+endif()
+
+option(CATBOX_ENABLE_LTO "Enable IPO/LTO for Release builds" ON)
+
+if (CATBOX_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT CATBOX_IPO_SUPPORTED OUTPUT CATBOX_IPO_ERROR)
+    if (CATBOX_IPO_SUPPORTED)
+        set(CATBOX_LTO_TARGETS catbox_core catbox)
+        if (TARGET catbox_tests)
+            list(APPEND CATBOX_LTO_TARGETS catbox_tests)
+        endif()
+        set_target_properties(${CATBOX_LTO_TARGETS} PROPERTIES
+            INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE
+            INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL TRUE
+        )
+    else()
+        message(STATUS "IPO/LTO is not supported: ${CATBOX_IPO_ERROR}")
+    endif()
 endif()
