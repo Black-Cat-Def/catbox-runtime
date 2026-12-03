@@ -63,7 +63,13 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake pkg-config libcap-dev nlohmann-json3-dev busybox-static curl runc crun
+          sudo apt-get install -y cmake pkg-config libcap-dev nlohmann-json3-dev busybox-static curl
+          if ! command -v runc >/dev/null 2>&1; then
+            sudo apt-get install -y runc
+          fi
+          if ! command -v crun >/dev/null 2>&1; then
+            sudo apt-get install -y crun
+          fi
 
       - name: Build Release
         run: |
@@ -368,16 +374,16 @@ jobs:
           set -e
           test "${STATS_EC}" -eq 7
           python3 -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    data = json.load(f)
-assert data["containerId"] == "ci-stats-json"
-assert data["exitCode"] == 7
-assert data["termSignal"] is None
-assert data["wallTimeUsec"] > 0
-assert data["cpu"]["usageUsec"] >= 0
-assert data["memory"]["peakBytes"] > 0
-' "${STATS_JSON}"
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              data = json.load(f)
+          assert data["containerId"] == "ci-stats-json"
+          assert data["exitCode"] == 7
+          assert data["termSignal"] is None
+          assert data["wallTimeUsec"] > 0
+          assert data["cpu"]["usageUsec"] >= 0
+          assert data["memory"]["peakBytes"] > 0
+          ' "${STATS_JSON}"
           test ! -d /sys/fs/cgroup/catbox/ci-stats-json
           rm -f "${STATS_JSON}"
 
@@ -387,13 +393,13 @@ assert data["memory"]["peakBytes"] > 0
           STRESS_REPORT="${RUNNER_TEMP}/ci_stress_report.json"
           sudo ./scripts/stress_test.sh --catbox ./build/catbox --rootfs .rootfs/busybox --parallel 8 --seq 15 --report "${STRESS_REPORT}"
           python3 -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    r = json.load(f)
-assert r["parallelCount"] == 8, r
-assert r["sequentialCount"] == 15, r
-assert r["oom"]["exitCode"] == 137 and r["oom"]["termSignal"] == 9, r
-' "${STRESS_REPORT}"
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              r = json.load(f)
+          assert r["parallelCount"] == 8, r
+          assert r["sequentialCount"] == 15, r
+          assert r["oom"]["exitCode"] == 137 and r["oom"]["termSignal"] == 9, r
+          ' "${STRESS_REPORT}"
           sudo rm -f "${STRESS_REPORT}"
 
       - name: Benchmark startup time (catbox vs crun vs runc)
@@ -411,20 +417,20 @@ assert r["oom"]["exitCode"] == 137 and r["oom"]["termSignal"] == 9, r
             --markdown "${BENCH_MD}"
           test -s "${BENCH_MD}"
           python3 -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    b = json.load(f)
-assert b["config"]["runs"] == 10, b
-assert b["config"]["parallelCount"] == 6, b
-for key in ("catbox_rootfs", "catbox_bundle", "crun_bundle", "runc_bundle"):
-    assert b["minimal"][key]["medianMs"] > 0, (key, b)
-for key in ("catbox_rootfs_limits", "catbox_bundle_limits", "crun_bundle_limits", "runc_bundle_limits"):
-    assert b["limits"][key]["medianMs"] > 0, (key, b)
-assert b["crunDefault"]["medianMs"] > 0, b
-assert b["runcDefault"]["medianMs"] > 0, b
-for rt in ("catbox", "crun", "runc"):
-    assert b["parallel"][rt]["medianWallMs"] > 0, (rt, b)
-for k, v in b["comparison"].items():
-    assert v > 0, (k, v)
-' "${BENCH_JSON}"
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              b = json.load(f)
+          assert b["config"]["runs"] == 10, b
+          assert b["config"]["parallelCount"] == 6, b
+          for key in ("catbox_rootfs", "catbox_bundle", "crun_bundle", "runc_bundle"):
+              assert b["minimal"][key]["medianMs"] > 0, (key, b)
+          for key in ("catbox_rootfs_limits", "catbox_bundle_limits", "crun_bundle_limits", "runc_bundle_limits"):
+              assert b["limits"][key]["medianMs"] > 0, (key, b)
+          assert b["crunDefault"]["medianMs"] > 0, b
+          assert b["runcDefault"]["medianMs"] > 0, b
+          for rt in ("catbox", "crun", "runc"):
+              assert b["parallel"][rt]["medianWallMs"] > 0, (rt, b)
+          for k, v in b["comparison"].items():
+              assert v > 0, (k, v)
+          ' "${BENCH_JSON}"
           sudo rm -f "${BENCH_JSON}" "${BENCH_MD}"

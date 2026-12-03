@@ -755,57 +755,114 @@ if has_crun:
     rows.append(("crun spec default (reference)", summary_crun_def))
 rows.append(("runc spec default (reference)", summary_def))
 
+par_cb = parallel_summary["catbox"]
+par_rc = parallel_summary["runc"]
+cb_min = summary_min["catbox_bundle"]
+rc_min = summary_min["runc_bundle"]
+cb_lim = summary_lim["catbox_bundle_limits"]
+rc_lim = summary_lim["runc_bundle_limits"]
+cb_rf_min = summary_min["catbox_rootfs"]
+cb_rf_lim = summary_lim["catbox_rootfs_limits"]
+cr_min = summary_min["crun_bundle"] if has_crun else None
+cr_lim = summary_lim["crun_bundle_limits"] if has_crun else None
+par_cr = parallel_summary["crun"] if has_crun else None
+
+def pick_best(vals, higher_is_better=False):
+    valid = [(idx, v) for idx, v in enumerate(vals) if v is not None]
+    if len(valid) < 2:
+        return set()
+    target = max(v for _, v in valid) if higher_is_better else min(v for _, v in valid)
+    return {idx for idx, v in valid if abs(v - target) <= 1e-9}
+
+def fmt_cell(text, is_best):
+    return "**" + text + "**" if is_best else text
+
+def fmt_matrix_row(metric, entries, higher_is_better=False):
+    best = pick_best([val for val, _ in entries], higher_is_better=higher_is_better)
+    return "| " + metric + " | " + " | ".join(
+        fmt_cell(txt, idx in best) for idx, (_, txt) in enumerate(entries)
+    ) + " |"
+
+def collect_row(cb_val, cr_val, rc_val):
+    items = [cb_val]
+    if has_crun:
+        items.append(cr_val)
+    items.append(rc_val)
+    return items
+
+def metric_pair(st):
+    return (st["medianMs"], "{0:.2f}".format(st["medianMs"]))
+
+def p95_max_pair(st):
+    return (st["p95Ms"], "{0:.2f} / {1:.2f}".format(st["p95Ms"], st["maxMs"]))
+
+def cpu_pair(st):
+    return (st["medianCpuMs"], "{0:.2f}".format(st["medianCpuMs"]))
+
+def spec_def_cell(st, is_best):
+    med = "{0:.2f}".format(st["medianMs"])
+    if is_best:
+        med = "**" + med + "**"
+    return med + " / {0:.2f}".format(st["p95Ms"])
+
 title_suffix = "crun и runc" if has_crun else "runc"
+rt_headers = ["`" + env_info["catboxVersion"] + "` (`--bundle`)"]
+if has_crun:
+    rt_headers.append("`" + env_info["crunVersion"] + "`")
+rt_headers.append("`" + env_info["runcVersion"] + "`")
+
+col_align = "|---|" + "|".join("---:" for _ in rt_headers) + "|"
+header_row = "| Тест / Метрика (`N = " + str(runs_count) + "`, `/bin/true`) | " + " | ".join(rt_headers) + " |"
+
+size_entries = collect_row(
+    (catbox_bytes, fmt_mb(catbox_bytes)),
+    (crun_bytes, fmt_mb(crun_bytes)) if has_crun else None,
+    (runc_bytes, fmt_mb(runc_bytes)),
+)
+spec_med_vals = collect_row(
+    None,
+    summary_crun_def["medianMs"] if has_crun else None,
+    summary_def["medianMs"],
+)
+spec_med_best = pick_best(spec_med_vals, higher_is_better=False)
+spec_def_cells = collect_row(
+    "— *(см. Minimal OCI)*",
+    spec_def_cell(summary_crun_def, 1 in spec_med_best) if has_crun else None,
+    spec_def_cell(summary_def, (2 if has_crun else 1) in spec_med_best),
+)
+
 md_lines = [
     f"# Сравнительный бенчмарк времени старта: catbox vs {title_suffix}",
     "",
     "- **Ядро Linux:** `" + env_info["kernel"] + "` (`" + env_info["architecture"] + "`)",
     "- **Процессор:** `" + env_info["cpuModel"] + "` (vCPU: `" + str(env_info["hostCpus"]) + "`)",
-    "- **Версия catbox:** `" + env_info["catboxVersion"] + "` — размер `" + fmt_mb(catbox_bytes) + "`",
-]
-if has_crun:
-    md_lines.append("- **Версия crun:** `" + env_info["crunVersion"] + "` — размер `" + fmt_mb(crun_bytes) + "`")
-md_lines.extend([
-    "- **Версия runc:** `" + env_info["runcVersion"] + "` — размер `" + fmt_mb(runc_bytes) + "`",
-    "- **Параметры прогона:** `warmup=" + str(warmup_count) + "`, `runs=" + str(runs_count) + "`, `parallel=" + str(parallel_count) + "`",
+    "- **Параметры прогона:** `warmup=" + str(warmup_count) + "`, `runs=" + str(runs_count) + "`, `parallel=" + str(parallel_count) + "` (прогонов залпа: `" + str(burst_rounds) + "`)",
     "",
-    "## Последовательный старт и завершение (`/bin/true`)",
+    "## Сводная матрица сравнения",
     "",
-    "| Сценарий | N | min (мс) | median (мс) | mean ± stdev (мс) | p95 (мс) | p99 (мс) | max (мс) | CPU median (мс) |",
-    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-])
-for label, st in rows:
-    md_lines.append(
-        "| {label} | {n} | {minMs:.2f} | {medianMs:.2f} | {meanMs:.2f} ± {stdevMs:.2f} | "
-        "{p95Ms:.2f} | {p99Ms:.2f} | {maxMs:.2f} | {medianCpuMs:.2f} |".format(
-            label=label,
-            **st,
-        )
-    )
-
-par_cb = parallel_summary["catbox"]
-par_rc = parallel_summary["runc"]
-md_lines.extend([
+    header_row,
+    col_align,
+    fmt_matrix_row("Размер бинарника", size_entries),
+    fmt_matrix_row("Minimal OCI — median (мс)", collect_row(metric_pair(cb_min), metric_pair(cr_min) if has_crun else None, metric_pair(rc_min))),
+    fmt_matrix_row("Minimal OCI — p95 / max (мс)", collect_row(p95_max_pair(cb_min), p95_max_pair(cr_min) if has_crun else None, p95_max_pair(rc_min))),
+    fmt_matrix_row("Minimal OCI — CPU median (мс)", collect_row(cpu_pair(cb_min), cpu_pair(cr_min) if has_crun else None, cpu_pair(rc_min))),
+    fmt_matrix_row("cgroups v2 (`64M`, `0.5`, `64`) — median (мс)", collect_row(metric_pair(cb_lim), metric_pair(cr_lim) if has_crun else None, metric_pair(rc_lim))),
+    fmt_matrix_row("cgroups v2 (`64M`, `0.5`, `64`) — p95 / max (мс)", collect_row(p95_max_pair(cb_lim), p95_max_pair(cr_lim) if has_crun else None, p95_max_pair(rc_lim))),
+    fmt_matrix_row("cgroups v2 (`64M`, `0.5`, `64`) — CPU median (мс)", collect_row(cpu_pair(cb_lim), cpu_pair(cr_lim) if has_crun else None, cpu_pair(rc_lim))),
+    "| Штатный `spec` default — median / p95 (мс) | " + " | ".join(spec_def_cells) + " |",
+    fmt_matrix_row("Штатный `spec` default — CPU median (мс)", collect_row((None, "—"), cpu_pair(summary_crun_def) if has_crun else None, cpu_pair(summary_def))),
+    fmt_matrix_row(f"Параллельный всплеск (`{parallel_count}x`) — время залпа (мс)", collect_row(
+        (par_cb["medianWallMs"], "{0:.2f}".format(par_cb["medianWallMs"])),
+        (par_cr["medianWallMs"], "{0:.2f}".format(par_cr["medianWallMs"])) if has_crun else None,
+        (par_rc["medianWallMs"], "{0:.2f}".format(par_rc["medianWallMs"])),
+    )),
+    fmt_matrix_row(f"Параллельный всплеск (`{parallel_count}x`) — пропускная способность", collect_row(
+        (par_cb["containersPerSec"], "{0:.2f} конт./с".format(par_cb["containersPerSec"])),
+        (par_cr["containersPerSec"], "{0:.2f} конт./с".format(par_cr["containersPerSec"])) if has_crun else None,
+        (par_rc["containersPerSec"], "{0:.2f} конт./с".format(par_rc["containersPerSec"])),
+    ), higher_is_better=True),
     "",
-    f"## Параллельный всплеск ({parallel_count} контейнеров одновременно, minimal OCI bundle)",
-    "",
-    "| Рантайм | Прогонов | Медиана залпа (мс) | Пропускная способность (конт./с) |",
-    "|---|---:|---:|---:|",
-    "| catbox | {r} | {w:.2f} | {cps:.2f} |".format(
-        r=burst_rounds, w=par_cb["medianWallMs"], cps=par_cb["containersPerSec"]
-    ),
-])
-if has_crun:
-    par_cr = parallel_summary["crun"]
-    md_lines.append(
-        "| crun | {r} | {w:.2f} | {cps:.2f} |".format(
-            r=burst_rounds, w=par_cr["medianWallMs"], cps=par_cr["containersPerSec"]
-        )
-    )
-md_lines.extend([
-    "| runc | {r} | {w:.2f} | {cps:.2f} |".format(
-        r=burst_rounds, w=par_rc["medianWallMs"], cps=par_rc["containersPerSec"]
-    ),
+    "- **CLI-режим `catbox --rootfs` (без OCI JSON):** minimal `median=" + "{0:.2f}".format(cb_rf_min["medianMs"]) + " мс` (`p95=" + "{0:.2f}".format(cb_rf_min["p95Ms"]) + "`, `CPU=" + "{0:.2f}".format(cb_rf_min["medianCpuMs"]) + " мс`); cgroups v2 `median=" + "{0:.2f}".format(cb_rf_lim["medianMs"]) + " мс` (`p95=" + "{0:.2f}".format(cb_rf_lim["p95Ms"]) + "`, `CPU=" + "{0:.2f}".format(cb_rf_lim["medianCpuMs"]) + " мс`).",
     "",
     "## Сводные коэффициенты",
     "",
@@ -815,7 +872,7 @@ md_lines.extend([
     "- **Параллельный всплеск (`{p}` контейнеров, `runc / catbox`):** `{r}x`".format(p=parallel_count, r=comparison["parallelBurstRatio"]),
     "- **Процессорное время (CPU median `runc / catbox`):** `{cpuTimeRatio}x`".format(**comparison),
     "- **Размер бинарника (`runc / catbox`):** `{binarySizeRatio}x`".format(**comparison),
-])
+]
 if has_crun:
     md_lines.extend([
         "- **Эквивалентный minimal OCI bundle (`crun / catbox` по медиане):** `{crunMinimalBundleRatio}x`".format(**comparison),
