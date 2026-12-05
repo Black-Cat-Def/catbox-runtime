@@ -3,6 +3,7 @@
 #include "cli.hpp"
 #include "isolation.hpp"
 #include "oci.hpp"
+#include "seccomp.hpp"
 #include "sync.hpp"
 #include "telemetry.hpp"
 
@@ -21,6 +22,7 @@
 #include <string_view>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -773,6 +775,31 @@ void test_cgroup_memory_limit() {
             threw_missing_ctrl = true;
         }
         CATBOX_EXPECT(threw_missing_ctrl);
+    }
+
+    {
+        const std::filesystem::path tmp_root =
+            std::filesystem::temp_directory_path() /
+            ("catbox_cg_fifo_test_" + std::to_string(static_cast<long>(::getpid())));
+        std::filesystem::create_directories(tmp_root / "catbox");
+        TempDirGuard dir_guard(tmp_root);
+
+        const std::filesystem::path ctrl_fifo = tmp_root / "catbox" / "cgroup.controllers";
+        if (::mkfifo(ctrl_fifo.c_str(), 0600) == 0) {
+            catbox::CgroupManager cg("fifo-box", false, tmp_root, false);
+            CATBOX_EXPECT(cg.controllers().empty());
+        }
+        std::error_code ec;
+        std::filesystem::remove(ctrl_fifo, ec);
+
+        {
+            std::ofstream out(ctrl_fifo, std::ios::binary);
+            out << std::string(70U * 1024U, 'x');
+        }
+        {
+            catbox::CgroupManager cg("huge-ctrl-box", false, tmp_root, false);
+            CATBOX_EXPECT(cg.controllers().empty());
+        }
     }
 }
 
@@ -1800,6 +1827,9 @@ bool contains_cap(const std::vector<std::string>& caps, std::string_view target)
 }
 
 void test_capabilities_parsing_and_resolution() {
+#if defined(__linux__) && defined(HAVE_LIBCAP)
+    CATBOX_EXPECT(catbox::has_libcap_support());
+#endif
     CATBOX_EXPECT(catbox::parse_capability_name("CAP_SYS_ADMIN") == 21);
     CATBOX_EXPECT(catbox::parse_capability_name("SYS_ADMIN") == 21);
     CATBOX_EXPECT(catbox::parse_capability_name("cap_net_bind_service") == 10);
@@ -1875,6 +1905,14 @@ void test_capabilities_parsing_and_resolution() {
         CATBOX_EXPECT(contains_cap(added_admin.bounding, "CAP_SYS_ADMIN"));
         CATBOX_EXPECT(contains_cap(added_admin.effective, "CAP_SYS_ADMIN"));
         CATBOX_EXPECT(contains_cap(added_admin.permitted, "CAP_SYS_ADMIN"));
+    }
+
+    {
+        const catbox::OciCapabilities added_all =
+            catbox::resolve_capability_sets(std::nullopt, {"ALL"}, {"ALL"});
+        CATBOX_EXPECT(!added_all.bounding.empty());
+        CATBOX_EXPECT(added_all.bounding == added_all.effective);
+        CATBOX_EXPECT(added_all.bounding == added_all.permitted);
     }
 
     {
@@ -2685,6 +2723,221 @@ void test_cli_stats_flags() {
     }
 }
 
+void test_seccomp_engine() {
+    const catbox::OciSeccomp def = catbox::default_seccomp_profile();
+    catbox::validate_seccomp_profile(def);
+    const std::vector<catbox::SeccompFilterInstruction> def_prog = catbox::compile_seccomp_bpf(def);
+    CATBOX_EXPECT(!def_prog.empty());
+    CATBOX_EXPECT(def_prog.size() <= 4096U);
+
+    const std::uint32_t native_arch = catbox::host_seccomp_audit_arch();
+    const std::uint64_t zero_args[6] = {0, 0, 0, 0, 0, 0};
+
+    const std::uint32_t foreign_arch = (native_arch == 0xC000003EU) ? 0x40000003U : 0xC000003EU;
+    CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, 0, foreign_arch, zero_args) == 0x80000000U);
+
+#if defined(__x86_64__)
+    const std::uint32_t x32_res = catbox::evaluate_seccomp_bpf(def_prog, 0x40000001, native_arch, zero_args);
+    CATBOX_EXPECT(x32_res == (0x00050000U | 1U));
+
+    catbox::OciSeccomp x32_prof = def;
+    x32_prof.architectures = {"SCMP_ARCH_X86_64", "SCMP_ARCH_X32"};
+    const auto x32_prog = catbox::compile_seccomp_bpf(x32_prof);
+    CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(x32_prog, 0x40000001, native_arch, zero_args) == (0x00050000U | 1U));
+
+    catbox::OciSeccomp log_prof;
+    log_prof.default_action = "SCMP_ACT_LOG";
+    const auto log_prog = catbox::compile_seccomp_bpf(log_prof);
+    CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(log_prog, 0x40000001, native_arch, zero_args) == (0x00050000U | 1U));
+#endif
+
+    const std::optional<int> nr_read = catbox::resolve_syscall_number("read");
+    const std::optional<int> nr_write = catbox::resolve_syscall_number("write");
+    const std::optional<int> nr_keyctl = catbox::resolve_syscall_number("keyctl");
+    const std::optional<int> nr_mount = catbox::resolve_syscall_number("mount");
+    const std::optional<int> nr_unshare = catbox::resolve_syscall_number("unshare");
+    const std::optional<int> nr_rt_sigsuspend = catbox::resolve_syscall_number("rt_sigsuspend");
+    const std::optional<int> nr_clone = catbox::resolve_syscall_number("clone");
+    const std::optional<int> nr_clone3 = catbox::resolve_syscall_number("clone3");
+    const std::optional<int> nr_io_uring_setup = catbox::resolve_syscall_number("io_uring_setup");
+    const std::optional<int> nr_vhangup = catbox::resolve_syscall_number("vhangup");
+    CATBOX_EXPECT(nr_read.has_value() && nr_write.has_value());
+    CATBOX_EXPECT(nr_keyctl.has_value() && nr_mount.has_value() && nr_unshare.has_value());
+    CATBOX_EXPECT(nr_rt_sigsuspend.has_value());
+    CATBOX_EXPECT(nr_clone.has_value());
+
+    if (nr_read.has_value() && nr_write.has_value() && nr_keyctl.has_value() &&
+        nr_mount.has_value() && nr_unshare.has_value()) {
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_read, native_arch, zero_args) == 0x7fff0000U);
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_write, native_arch, zero_args) == 0x7fff0000U);
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_keyctl, native_arch, zero_args) == (0x00050000U | 1U));
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_mount, native_arch, zero_args) == (0x00050000U | 1U));
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_unshare, native_arch, zero_args) == (0x00050000U | 1U));
+    }
+    if (nr_io_uring_setup.has_value()) {
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_io_uring_setup, native_arch, zero_args) == (0x00050000U | 1U));
+    }
+    if (nr_vhangup.has_value()) {
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_vhangup, native_arch, zero_args) == (0x00050000U | 1U));
+    }
+    if (nr_clone3.has_value()) {
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_clone3, native_arch, zero_args) == (0x00050000U | static_cast<std::uint32_t>(ENOSYS)));
+    }
+    if (nr_clone.has_value()) {
+        const std::uint64_t fork_args[6] = {static_cast<std::uint64_t>(SIGCHLD), 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+        const std::uint64_t thread_args[6] = {0x00000100ULL | 0x00010000ULL | 0x00000800ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+        const std::uint64_t newuser_args[6] = {0x10000000ULL | static_cast<std::uint64_t>(SIGCHLD), 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+        const std::uint64_t newns_args[6] = {0x00020000ULL | 0x40000000ULL | static_cast<std::uint64_t>(SIGCHLD), 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_clone, native_arch, fork_args) == 0x7fff0000U);
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_clone, native_arch, thread_args) == 0x7fff0000U);
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_clone, native_arch, newuser_args) == (0x00050000U | 1U));
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(def_prog, *nr_clone, native_arch, newns_args) == (0x00050000U | 1U));
+    }
+
+    if (nr_read.has_value() && nr_write.has_value()) {
+        catbox::OciSeccomp dup_prof;
+        dup_prof.default_action = "SCMP_ACT_ALLOW";
+        catbox::OciSeccompSyscall r1;
+        r1.names = {"read", "write"};
+        r1.action = "SCMP_ACT_ERRNO";
+        r1.errno_ret = 1U;
+        catbox::OciSeccompSyscall r2;
+        r2.names = {"read"};
+        r2.action = "SCMP_ACT_ALLOW";
+        catbox::OciSeccompSyscall r3;
+        r3.names = {"write"};
+        r3.action = "SCMP_ACT_ERRNO";
+        r3.errno_ret = 13U;
+        dup_prof.syscalls = {r1, r2, r3};
+        const auto dup_prog = catbox::compile_seccomp_bpf(dup_prof);
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(dup_prog, *nr_read, native_arch, zero_args) == 0x7fff0000U);
+        CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(dup_prog, *nr_write, native_arch, zero_args) == (0x00050000U | 13U));
+    }
+
+    if (nr_write.has_value()) {
+        const std::uint64_t big_val = 0x0000000200000100ULL;
+        const struct {
+            const char* op;
+            std::uint64_t val;
+            std::uint64_t val2;
+            std::uint64_t match_arg;
+            std::uint64_t miss_arg;
+        } op_cases[] = {
+            {"SCMP_CMP_EQ", big_val, 0ULL, big_val, big_val + 1ULL},
+            {"SCMP_CMP_NE", big_val, 0ULL, big_val - 1ULL, big_val},
+            {"SCMP_CMP_GT", big_val, 0ULL, big_val + 1ULL, big_val},
+            {"SCMP_CMP_GE", big_val, 0ULL, big_val, big_val - 1ULL},
+            {"SCMP_CMP_LT", big_val, 0ULL, 0x00000001FFFFFFFFULL, big_val},
+            {"SCMP_CMP_LE", big_val, 0ULL, big_val, 0x0000000300000000ULL},
+            {"SCMP_CMP_MASKED_EQ", 0x0000000F000000FFULL, 0x0000000200000005ULL,
+             0x000000F212345605ULL, 0x000000F212345604ULL},
+        };
+        for (const auto& tc : op_cases) {
+            catbox::OciSeccomp prof;
+            prof.default_action = "SCMP_ACT_ALLOW";
+            catbox::OciSeccompSyscall rule;
+            rule.names = {"write"};
+            rule.action = "SCMP_ACT_ERRNO";
+            rule.errno_ret = 13U;
+            rule.args.push_back(catbox::OciSeccompArg{1U, tc.val, tc.val2, tc.op});
+            prof.syscalls.push_back(rule);
+            const auto prog = catbox::compile_seccomp_bpf(prof);
+
+            const std::uint64_t a_match[6] = {0ULL, tc.match_arg, 0ULL, 0ULL, 0ULL, 0ULL};
+            const std::uint64_t a_miss[6] = {0ULL, tc.miss_arg, 0ULL, 0ULL, 0ULL, 0ULL};
+            CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(prog, *nr_write, native_arch, a_match) == (0x00050000U | 13U));
+            CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(prog, *nr_write, native_arch, a_miss) == 0x7fff0000U);
+        }
+    }
+
+    {
+        const catbox::OciSeccomp wrapped = catbox::parse_seccomp_profile_json(
+            R"({"seccomp":{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[
+                {"names":["read"],"action":"SCMP_ACT_KILL_PROCESS"},
+                {"names":["write"],"action":"SCMP_ACT_KILL_THREAD"},
+                {"names":["close"],"action":"SCMP_ACT_TRAP"},
+                {"names":["getpid"],"action":"SCMP_ACT_LOG"},
+                {"names":["getuid"],"action":"SCMP_ACT_TRACE","errnoRet":5000}
+            ]}})"
+        );
+        const auto wprog = catbox::compile_seccomp_bpf(wrapped);
+        const auto nr_close = catbox::resolve_syscall_number("close");
+        const auto nr_getpid = catbox::resolve_syscall_number("getpid");
+        const auto nr_getuid = catbox::resolve_syscall_number("getuid");
+        if (nr_read.has_value() && nr_write.has_value() && nr_close.has_value() &&
+            nr_getpid.has_value() && nr_getuid.has_value()) {
+            CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(wprog, *nr_read, native_arch, zero_args) == 0x80000000U);
+            CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(wprog, *nr_write, native_arch, zero_args) == 0x00000000U);
+            CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(wprog, *nr_close, native_arch, zero_args) == 0x00030000U);
+            CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(wprog, *nr_getpid, native_arch, zero_args) == 0x7ffc0000U);
+            CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(wprog, *nr_getuid, native_arch, zero_args) == (0x7ff00000U | 5000U));
+        }
+
+        catbox::OciSeccomp foreign_only;
+        foreign_only.default_action = "SCMP_ACT_ALLOW";
+        foreign_only.architectures = {"SCMP_ARCH_S390X"};
+        bool threw_arch = false;
+        try {
+            (void)catbox::compile_seccomp_bpf(foreign_only);
+        } catch (const std::runtime_error&) {
+            threw_arch = true;
+        }
+        CATBOX_EXPECT(threw_arch);
+    }
+
+    {
+        const std::filesystem::path huge_sec =
+            std::filesystem::temp_directory_path() /
+            ("catbox_huge_seccomp_" + std::to_string(static_cast<long>(::getpid())) + ".json");
+        {
+            std::ofstream out(huge_sec, std::ios::binary);
+            const std::string chunk(65536U, ' ');
+            for (std::size_t i = 0; i < 65U; ++i) {
+                out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            }
+        }
+        TempFileGuard huge_guard(huge_sec);
+        bool threw_huge = false;
+        try {
+            (void)catbox::load_seccomp_profile_file(huge_sec);
+        } catch (const std::runtime_error&) {
+            threw_huge = true;
+        }
+        CATBOX_EXPECT(threw_huge);
+    }
+
+    const pid_t pid = ::fork();
+    CATBOX_EXPECT(pid >= 0);
+    if (pid == 0) {
+        bool ok = false;
+        try {
+            catbox::apply_no_new_privileges(false);
+            catbox::apply_seccomp_profile(catbox::default_seccomp_profile(), false);
+            errno = 0;
+#ifdef SYS_keyctl
+            const long rc = ::syscall(SYS_keyctl, 0L, 0L, 0L, 0L, 0L);
+            if (rc < 0 && errno == EPERM && ::getpid() > 0) {
+                ok = true;
+            }
+#else
+            ok = (::getpid() > 0);
+#endif
+        } catch (...) {
+            ok = false;
+        }
+        ::_exit(ok ? 0 : 1);
+    }
+    if (pid > 0) {
+        int status = 0;
+        pid_t waited = -1;
+        do {
+            waited = ::waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        CATBOX_EXPECT(waited == pid);
+        CATBOX_EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+}
+
 }
 
 int main() {
@@ -2724,6 +2977,7 @@ int main() {
     test_capabilities_parsing_and_resolution();
     test_cli_capabilities_flags();
     test_cli_no_new_privileges_flags();
+    test_seccomp_engine();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

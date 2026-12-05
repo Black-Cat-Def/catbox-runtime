@@ -252,6 +252,40 @@ void set_cap_flag_values(cap_t handle, cap_flag_t flag, const std::vector<int>& 
 }
 #endif
 
+std::vector<std::string> runtime_grantable_all_capabilities() {
+#if defined(__linux__) && defined(HAVE_LIBCAP)
+    struct ScopedProcCaps {
+        cap_t handle = nullptr;
+        ~ScopedProcCaps() {
+            if (handle != nullptr) {
+                ::cap_free(handle);
+            }
+        }
+    };
+    ScopedProcCaps proc_caps{(::geteuid() == 0U) ? ::cap_get_proc() : nullptr};
+    std::vector<std::string> result;
+    result.reserve(kKnownCapabilitiesCount);
+    for (std::size_t idx = 0; idx < kKnownCapabilitiesCount; ++idx) {
+        const int cap_val = static_cast<int>(idx);
+        const int bset = ::prctl(PR_CAPBSET_READ, static_cast<unsigned long>(cap_val), 0UL, 0UL, 0UL);
+        if (bset < 0 && errno == EINVAL) {
+            break;
+        }
+        if (proc_caps.handle != nullptr) {
+            cap_flag_value_t flag_val = CAP_CLEAR;
+            if (::cap_get_flag(proc_caps.handle, static_cast<cap_value_t>(cap_val), CAP_PERMITTED, &flag_val) < 0 ||
+                flag_val != CAP_SET) {
+                continue;
+            }
+        }
+        result.emplace_back(kKnownCapabilities[idx]);
+    }
+    return result;
+#else
+    return all_known_capabilities();
+#endif
+}
+
 }
 
 bool has_libcap_support() noexcept {
@@ -412,7 +446,7 @@ OciCapabilities resolve_capability_sets(
 
     for (const std::string& token : cap_add) {
         if (equals_ignore_case(token, "ALL")) {
-            for (const std::string& cap : all_known_capabilities()) {
+            for (const std::string& cap : runtime_grantable_all_capabilities()) {
                 push_unique(result.bounding, cap);
                 push_unique(result.effective, cap);
                 push_unique(result.permitted, cap);
@@ -482,12 +516,13 @@ void apply_capabilities_and_user(
         }
     }
 
+    if (::setgroups(0U, nullptr) < 0) {
+        throw std::runtime_error(
+            "setgroups(0, nullptr): " + std::string(std::strerror(errno))
+        );
+    }
+
     if (uid != 0U || gid != 0U) {
-        if (::setgroups(0U, nullptr) < 0) {
-            throw std::runtime_error(
-                "setgroups(0, nullptr): " + std::string(std::strerror(errno))
-            );
-        }
         const gid_t target_gid = static_cast<gid_t>(gid);
         if (::setresgid(target_gid, target_gid, target_gid) < 0) {
             throw std::runtime_error(

@@ -44,11 +44,16 @@ bool contains_controller(const std::vector<std::string>& list, std::string_view 
     return false;
 }
 
+constexpr std::size_t kMaxCgroupFileBytes = 64U * 1024U;
+
 std::optional<std::string> read_cgroup_file(const std::filesystem::path& file_path, int& err_out) {
     err_out = 0;
     int open_flags = O_RDONLY | O_CLOEXEC;
 #ifdef O_NOFOLLOW
     open_flags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+    open_flags |= O_NONBLOCK;
 #endif
     int fd = -1;
     while (true) {
@@ -63,12 +68,30 @@ std::optional<std::string> read_cgroup_file(const std::filesystem::path& file_pa
         return std::nullopt;
     }
 
+    struct stat st{};
+    if (::fstat(fd, &st) < 0) {
+        err_out = errno;
+        ::close(fd);
+        return std::nullopt;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        err_out = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        ::close(fd);
+        return std::nullopt;
+    }
+
     std::string content;
     char buf[4096];
     while (true) {
         const ssize_t n = ::read(fd, buf, sizeof(buf));
         if (n > 0) {
-            content.append(buf, static_cast<std::size_t>(n));
+            const std::size_t chunk_size = static_cast<std::size_t>(n);
+            if (chunk_size > kMaxCgroupFileBytes - content.size()) {
+                err_out = EFBIG;
+                ::close(fd);
+                return std::nullopt;
+            }
+            content.append(buf, chunk_size);
             continue;
         }
         if (n == 0) {
@@ -82,7 +105,7 @@ std::optional<std::string> read_cgroup_file(const std::filesystem::path& file_pa
         return std::nullopt;
     }
 
-    if (::close(fd) < 0) {
+    if (::close(fd) < 0 && errno != EINTR) {
         err_out = errno;
         return std::nullopt;
     }
@@ -96,6 +119,9 @@ bool write_cgroup_file(const std::filesystem::path& file_path, std::string_view 
 #ifdef O_NOFOLLOW
     open_flags |= O_NOFOLLOW;
 #endif
+#ifdef O_NONBLOCK
+    open_flags |= O_NONBLOCK;
+#endif
     int fd = -1;
     while (true) {
         fd = ::open(file_path.c_str(), open_flags);
@@ -106,6 +132,18 @@ bool write_cgroup_file(const std::filesystem::path& file_path, std::string_view 
             continue;
         }
         err_out = errno;
+        return false;
+    }
+
+    struct stat st{};
+    if (::fstat(fd, &st) < 0) {
+        err_out = errno;
+        ::close(fd);
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        err_out = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        ::close(fd);
         return false;
     }
 
@@ -132,7 +170,7 @@ bool write_cgroup_file(const std::filesystem::path& file_path, std::string_view 
         written_total += static_cast<std::size_t>(n);
     }
 
-    if (::close(fd) < 0) {
+    if (::close(fd) < 0 && errno != EINTR) {
         err_out = errno;
         return false;
     }
@@ -588,12 +626,15 @@ void CgroupManager::cleanup() noexcept {
         ::nanosleep(&delay, nullptr);
     }
 
-    if (!removed) {
-        std::cerr << "catbox [warn]: rmdir(\"" << cgroup_dir_.string() << "\"): "
-                  << std::strerror(last_errno) << "\n";
-    } else if (verbose_) {
-        std::cerr << "catbox [info]: удалена контрольная группа cgroup v2: "
-                  << cgroup_dir_.string() << "\n";
+    try {
+        if (!removed) {
+            std::cerr << "catbox [warn]: rmdir(\"" << cgroup_dir_.c_str() << "\"): "
+                      << std::strerror(last_errno) << "\n";
+        } else if (verbose_) {
+            std::cerr << "catbox [info]: удалена контрольная группа cgroup v2: "
+                      << cgroup_dir_.c_str() << "\n";
+        }
+    } catch (...) {
     }
 
     active_ = false;

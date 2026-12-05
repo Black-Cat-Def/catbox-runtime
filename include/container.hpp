@@ -20,6 +20,27 @@ struct OciCapabilities {
     std::vector<std::string> ambient;
 };
 
+struct OciSeccompArg {
+    std::uint32_t index = 0;
+    std::uint64_t value = 0;
+    std::uint64_t value_two = 0;
+    std::string op;
+};
+
+struct OciSeccompSyscall {
+    std::vector<std::string> names;
+    std::string action;
+    std::optional<std::uint32_t> errno_ret;
+    std::vector<OciSeccompArg> args;
+};
+
+struct OciSeccomp {
+    std::string default_action;
+    std::optional<std::uint32_t> default_errno_ret;
+    std::vector<std::string> architectures;
+    std::vector<OciSeccompSyscall> syscalls;
+};
+
 enum class StatsOutputMode {
     None,
     Text,

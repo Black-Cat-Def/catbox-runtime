@@ -22,6 +22,7 @@ add_library(catbox_core STATIC
     src/cli.cpp
     src/cgroup.cpp
     src/oci.cpp
+    src/seccomp.cpp
     src/sync.cpp
     src/telemetry.cpp
     src/isolation.cpp
@@ -68,6 +69,8 @@ endif()
 
 target_link_libraries(catbox_core PUBLIC nlohmann_json::nlohmann_json)
 
+option(CATBOX_REQUIRE_LIBCAP "Require libcap on Linux builds" ON)
+
 find_package(PkgConfig QUIET)
 if (PKG_CONFIG_FOUND)
     pkg_check_modules(LIBCAP QUIET IMPORTED_TARGET libcap)
@@ -85,8 +88,10 @@ else()
         target_include_directories(catbox_core PUBLIC ${CAP_INCLUDE_DIR})
         target_compile_definitions(catbox_core PUBLIC HAVE_LIBCAP=1)
         message(STATUS "libcap found (${CAP_LIB}, ${CAP_INCLUDE_DIR}): capabilities support enabled")
+    elseif (UNIX AND NOT APPLE AND CATBOX_REQUIRE_LIBCAP)
+        message(FATAL_ERROR "libcap and <sys/capability.h> are required on Linux (install libcap-dev or disable CATBOX_REQUIRE_LIBCAP)")
     else()
-        message(STATUS "libcap not found (both libcap and <sys/capability.h> are required for Stage 3)")
+        message(WARNING "libcap not found: runtime capabilities support is disabled")
     endif()
 endif()
 
