@@ -20,6 +20,12 @@ struct OciCapabilities {
     std::vector<std::string> ambient;
 };
 
+struct OciRlimit {
+    std::string type;
+    std::uint64_t hard = 0;
+    std::uint64_t soft = 0;
+};
+
 struct OciSeccompArg {
     std::uint32_t index = 0;
     std::uint64_t value = 0;
@@ -39,6 +45,11 @@ struct OciSeccomp {
     std::optional<std::uint32_t> default_errno_ret;
     std::vector<std::string> architectures;
     std::vector<OciSeccompSyscall> syscalls;
+};
+
+enum class NetworkMode {
+    None,
+    Host
 };
 
 enum class StatsOutputMode {
@@ -62,6 +73,13 @@ struct ContainerConfig {
     bool readonly_rootfs = false;
     std::optional<OciCapabilities> capabilities;
     bool no_new_privileges = true;
+    NetworkMode network_mode = NetworkMode::Host;
+    bool mount_dev_shm = true;
+    std::uint64_t shm_size_bytes = 64ULL * 1024ULL * 1024ULL;
+    std::vector<OciRlimit> rlimits;
+    std::vector<std::string> masked_paths;
+    std::vector<std::string> readonly_paths;
+    std::optional<OciSeccomp> seccomp;
     bool verbose = false;
     bool new_session = false;
     StatsOutputMode stats_mode = StatsOutputMode::None;

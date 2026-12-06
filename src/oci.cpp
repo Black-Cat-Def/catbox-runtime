@@ -2,15 +2,17 @@
 #include "capabilities.hpp"
 #include "cgroup.hpp"
 #include "cli.hpp"
+#include "seccomp.hpp"
+#include "seccomp_internal.hpp"
 
 #include <cstdint>
 #include <fstream>
-#include <iterator>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -75,6 +77,94 @@ bool is_valid_env_entry(std::string_view entry) {
     return eq_pos != std::string_view::npos && eq_pos > 0;
 }
 
+struct RlimitEntry {
+    std::string_view name;
+    int resource;
+};
+
+constexpr RlimitEntry kRlimitTable[] = {
+#ifdef RLIMIT_AS
+    {"RLIMIT_AS", static_cast<int>(RLIMIT_AS)},
+#endif
+#ifdef RLIMIT_CORE
+    {"RLIMIT_CORE", static_cast<int>(RLIMIT_CORE)},
+#endif
+#ifdef RLIMIT_CPU
+    {"RLIMIT_CPU", static_cast<int>(RLIMIT_CPU)},
+#endif
+#ifdef RLIMIT_DATA
+    {"RLIMIT_DATA", static_cast<int>(RLIMIT_DATA)},
+#endif
+#ifdef RLIMIT_FSIZE
+    {"RLIMIT_FSIZE", static_cast<int>(RLIMIT_FSIZE)},
+#endif
+#ifdef RLIMIT_LOCKS
+    {"RLIMIT_LOCKS", static_cast<int>(RLIMIT_LOCKS)},
+#endif
+#ifdef RLIMIT_MEMLOCK
+    {"RLIMIT_MEMLOCK", static_cast<int>(RLIMIT_MEMLOCK)},
+#endif
+#ifdef RLIMIT_MSGQUEUE
+    {"RLIMIT_MSGQUEUE", static_cast<int>(RLIMIT_MSGQUEUE)},
+#endif
+#ifdef RLIMIT_NICE
+    {"RLIMIT_NICE", static_cast<int>(RLIMIT_NICE)},
+#endif
+#ifdef RLIMIT_NOFILE
+    {"RLIMIT_NOFILE", static_cast<int>(RLIMIT_NOFILE)},
+#endif
+#ifdef RLIMIT_NPROC
+    {"RLIMIT_NPROC", static_cast<int>(RLIMIT_NPROC)},
+#endif
+#ifdef RLIMIT_RSS
+    {"RLIMIT_RSS", static_cast<int>(RLIMIT_RSS)},
+#endif
+#ifdef RLIMIT_RTPRIO
+    {"RLIMIT_RTPRIO", static_cast<int>(RLIMIT_RTPRIO)},
+#endif
+#ifdef RLIMIT_RTTIME
+    {"RLIMIT_RTTIME", static_cast<int>(RLIMIT_RTTIME)},
+#endif
+#ifdef RLIMIT_SIGPENDING
+    {"RLIMIT_SIGPENDING", static_cast<int>(RLIMIT_SIGPENDING)},
+#endif
+#ifdef RLIMIT_STACK
+    {"RLIMIT_STACK", static_cast<int>(RLIMIT_STACK)},
+#endif
+    {"", -1}
+};
+
+constexpr std::size_t kRlimitTableCount =
+    (sizeof(kRlimitTable) / sizeof(kRlimitTable[0])) - 1U;
+
+char ascii_toupper_oci(char ch) noexcept {
+    if (ch >= 'a' && ch <= 'z') {
+        return static_cast<char>(ch - ('a' - 'A'));
+    }
+    return ch;
+}
+
+bool is_canonical_rlimit_format(std::string_view name) noexcept {
+    constexpr std::string_view kPrefix = "RLIMIT_";
+    if (name.size() <= kPrefix.size() || name.substr(0, kPrefix.size()) != kPrefix) {
+        return false;
+    }
+    for (char ch : name) {
+        if (ch >= 'a' && ch <= 'z') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_supported_runtime_namespace_type(std::string_view ns_type) noexcept {
+    return ns_type == "pid" ||
+           ns_type == "network" ||
+           ns_type == "mount" ||
+           ns_type == "ipc" ||
+           ns_type == "uts";
+}
+
 bool is_valid_linux_namespace_type(std::string_view ns_type) {
     return ns_type == "pid" ||
            ns_type == "network" ||
@@ -118,9 +208,9 @@ void validate_oci_spec(const OciSpec& spec) {
         throw std::runtime_error("catbox: process.args[0] в OCI-спецификации не может быть пустой строкой");
     }
 
-    if (spec.process.cwd.empty() || spec.process.cwd.front() != '/' || contains_nul(spec.process.cwd)) {
+    if (!is_valid_container_abs_path(spec.process.cwd)) {
         throw std::runtime_error(
-            "catbox: поле process.cwd в OCI-спецификации должно быть абсолютным путём ('" +
+            "catbox: поле process.cwd в OCI-спецификации должно быть абсолютным путём без '..' ('" +
             spec.process.cwd + "')"
         );
     }
@@ -138,10 +228,12 @@ void validate_oci_spec(const OciSpec& spec) {
         validate_capability_sets(*spec.process.capabilities);
     }
 
+    validate_rlimits(spec.process.rlimits);
+
     for (const OciMount& mount_entry : spec.mounts) {
-        if (mount_entry.destination.empty() ||
-            mount_entry.destination.front() != '/' ||
-            contains_nul(mount_entry.destination) ||
+        const std::optional<std::string> norm_dest =
+            normalize_container_abs_path(mount_entry.destination);
+        if (!norm_dest.has_value() ||
             contains_nul(mount_entry.type) ||
             contains_nul(mount_entry.source)) {
             throw std::runtime_error(
@@ -153,6 +245,16 @@ void validate_oci_spec(const OciSpec& spec) {
             if (contains_nul(opt)) {
                 throw std::runtime_error("catbox: параметр mounts[].options содержит нулевой байт");
             }
+            if (*norm_dest == "/dev/shm" &&
+                mount_entry.type == "tmpfs" &&
+                opt.size() >= 5U &&
+                opt.compare(0U, 5U, "size=") == 0) {
+                if (!parse_memory_limit(std::string_view(opt).substr(5U)).has_value()) {
+                    throw std::runtime_error(
+                        "catbox: недопустимый параметр размера /dev/shm в mounts[].options: '" + opt + "'"
+                    );
+                }
+            }
         }
     }
 
@@ -160,6 +262,8 @@ void validate_oci_spec(const OciSpec& spec) {
         throw std::runtime_error("catbox: поле linux.cgroupsPath содержит нулевой байт");
     }
 
+    std::vector<std::string_view> seen_ns_types;
+    seen_ns_types.reserve(spec.linux_config.namespaces.size());
     for (const OciNamespace& ns_entry : spec.linux_config.namespaces) {
         if (contains_nul(ns_entry.type) ||
             contains_nul(ns_entry.path) ||
@@ -169,6 +273,36 @@ void validate_oci_spec(const OciSpec& spec) {
                 ns_entry.type + "'"
             );
         }
+        for (std::string_view seen : seen_ns_types) {
+            if (seen == ns_entry.type) {
+                throw std::runtime_error(
+                    "catbox: дублирующийся тип пространства имён в linux.namespaces: '" +
+                    ns_entry.type + "'"
+                );
+            }
+        }
+        seen_ns_types.push_back(ns_entry.type);
+    }
+
+    for (const std::string& masked : spec.linux_config.masked_paths) {
+        const std::optional<std::string> normalized = normalize_container_abs_path(masked);
+        if (!normalized.has_value() || *normalized == "/") {
+            throw std::runtime_error(
+                "catbox: недопустимый путь в linux.maskedPaths: '" + masked + "'"
+            );
+        }
+    }
+
+    for (const std::string& ro_path : spec.linux_config.readonly_paths) {
+        if (!normalize_container_abs_path(ro_path).has_value()) {
+            throw std::runtime_error(
+                "catbox: недопустимый путь в linux.readonlyPaths: '" + ro_path + "'"
+            );
+        }
+    }
+
+    if (spec.linux_config.seccomp.has_value()) {
+        validate_seccomp_profile(*spec.linux_config.seccomp);
     }
 
     if (spec.linux_config.resources.has_value()) {
@@ -224,7 +358,7 @@ std::string read_optional_string(
     std::string_view default_value,
     std::string_view context
 ) {
-    if (!obj.contains(key)) {
+    if (!obj.contains(key) || obj.at(key).is_null()) {
         return std::string(default_value);
     }
     const nlohmann::json& value = obj.at(key);
@@ -242,7 +376,7 @@ bool read_optional_bool(
     bool default_value,
     std::string_view context
 ) {
-    if (!obj.contains(key)) {
+    if (!obj.contains(key) || obj.at(key).is_null()) {
         return default_value;
     }
     const nlohmann::json& value = obj.at(key);
@@ -260,16 +394,26 @@ std::uint32_t read_optional_u32(
     std::uint32_t default_value,
     std::string_view context
 ) {
-    if (!obj.contains(key)) {
+    if (!obj.contains(key) || obj.at(key).is_null()) {
         return default_value;
     }
     const nlohmann::json& value = obj.at(key);
-    if (!value.is_number_unsigned()) {
+    std::uint64_t raw = 0U;
+    if (value.is_number_unsigned()) {
+        raw = value.get<std::uint64_t>();
+    } else if (value.is_number_integer()) {
+        const std::int64_t signed_val = value.get<std::int64_t>();
+        if (signed_val < 0) {
+            throw std::runtime_error(
+                "catbox: поле '" + std::string(context) + "." + key + "' должно быть неотрицательным целым числом"
+            );
+        }
+        raw = static_cast<std::uint64_t>(signed_val);
+    } else {
         throw std::runtime_error(
             "catbox: поле '" + std::string(context) + "." + key + "' должно быть неотрицательным целым числом"
         );
     }
-    const std::uint64_t raw = value.get<std::uint64_t>();
     if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
         throw std::runtime_error(
             "catbox: значение '" + std::string(context) + "." + key + "' выходит за пределы uint32"
@@ -351,19 +495,19 @@ OciCapabilities parse_capabilities_object(const nlohmann::json& caps_json) {
         throw std::runtime_error("catbox: поле 'process.capabilities' должно быть JSON-объектом");
     }
     OciCapabilities caps;
-    if (caps_json.contains("bounding")) {
+    if (caps_json.contains("bounding") && !caps_json.at("bounding").is_null()) {
         caps.bounding = read_string_array(caps_json.at("bounding"), "process.capabilities.bounding");
     }
-    if (caps_json.contains("effective")) {
+    if (caps_json.contains("effective") && !caps_json.at("effective").is_null()) {
         caps.effective = read_string_array(caps_json.at("effective"), "process.capabilities.effective");
     }
-    if (caps_json.contains("inheritable")) {
+    if (caps_json.contains("inheritable") && !caps_json.at("inheritable").is_null()) {
         caps.inheritable = read_string_array(caps_json.at("inheritable"), "process.capabilities.inheritable");
     }
-    if (caps_json.contains("permitted")) {
+    if (caps_json.contains("permitted") && !caps_json.at("permitted").is_null()) {
         caps.permitted = read_string_array(caps_json.at("permitted"), "process.capabilities.permitted");
     }
-    if (caps_json.contains("ambient")) {
+    if (caps_json.contains("ambient") && !caps_json.at("ambient").is_null()) {
         caps.ambient = read_string_array(caps_json.at("ambient"), "process.capabilities.ambient");
     }
     return caps;
@@ -393,12 +537,37 @@ OciProcess parse_process_object(const nlohmann::json& process_json) {
     }
     process.args = read_string_array(process_json.at("args"), "process.args");
 
-    if (process_json.contains("env")) {
+    if (process_json.contains("env") && !process_json.at("env").is_null()) {
         process.env = read_string_array(process_json.at("env"), "process.env");
     }
 
     if (process_json.contains("capabilities") && !process_json.at("capabilities").is_null()) {
         process.capabilities = parse_capabilities_object(process_json.at("capabilities"));
+    }
+
+    if (process_json.contains("rlimits") && !process_json.at("rlimits").is_null()) {
+        const nlohmann::json& rlimits_json = process_json.at("rlimits");
+        if (!rlimits_json.is_array()) {
+            throw std::runtime_error("catbox: поле 'process.rlimits' должно быть массивом");
+        }
+        process.rlimits.reserve(rlimits_json.size());
+        for (const nlohmann::json& item : rlimits_json) {
+            if (!item.is_object()) {
+                throw std::runtime_error(
+                    "catbox: элемент массива 'process.rlimits' должен быть JSON-объектом"
+                );
+            }
+            OciRlimit rl;
+            rl.type = read_required_string(item, "type", "process.rlimits[]");
+            if (!item.contains("hard") || !item.contains("soft")) {
+                throw std::runtime_error(
+                    "catbox: в 'process.rlimits[]' обязательны поля 'hard' и 'soft'"
+                );
+            }
+            rl.hard = parse_strict_u64(item, "hard", "process.rlimits[]");
+            rl.soft = parse_strict_u64(item, "soft", "process.rlimits[]");
+            process.rlimits.push_back(std::move(rl));
+        }
     }
 
     return process;
@@ -428,7 +597,7 @@ std::vector<OciMount> parse_mounts_array(const nlohmann::json& mounts_json) {
         m.destination = read_required_string(entry, "destination", "mounts[]");
         m.type = read_optional_string(entry, "type", "", "mounts[]");
         m.source = read_optional_string(entry, "source", "", "mounts[]");
-        if (entry.contains("options")) {
+        if (entry.contains("options") && !entry.at("options").is_null()) {
             m.options = read_string_array(entry.at("options"), "mounts[].options");
         }
         mounts.push_back(std::move(m));
@@ -493,7 +662,7 @@ OciLinux parse_linux_object(const nlohmann::json& linux_json) {
     OciLinux linux_cfg;
     linux_cfg.cgroups_path = read_optional_string(linux_json, "cgroupsPath", "", "linux");
 
-    if (linux_json.contains("namespaces")) {
+    if (linux_json.contains("namespaces") && !linux_json.at("namespaces").is_null()) {
         const nlohmann::json& ns_array = linux_json.at("namespaces");
         if (!ns_array.is_array()) {
             throw std::runtime_error("catbox: поле 'linux.namespaces' должно быть массивом");
@@ -516,9 +685,209 @@ OciLinux parse_linux_object(const nlohmann::json& linux_json) {
         linux_cfg.resources = parse_linux_resources(linux_json.at("resources"));
     }
 
+    if (linux_json.contains("maskedPaths") && !linux_json.at("maskedPaths").is_null()) {
+        linux_cfg.masked_paths = read_string_array(linux_json.at("maskedPaths"), "linux.maskedPaths");
+    }
+
+    if (linux_json.contains("readonlyPaths") && !linux_json.at("readonlyPaths").is_null()) {
+        linux_cfg.readonly_paths = read_string_array(linux_json.at("readonlyPaths"), "linux.readonlyPaths");
+    }
+
+    if (linux_json.contains("seccomp") && !linux_json.at("seccomp").is_null()) {
+        const nlohmann::json& seccomp_json = linux_json.at("seccomp");
+        if (!seccomp_json.is_object()) {
+            throw std::runtime_error("catbox: поле 'linux.seccomp' должно быть JSON-объектом");
+        }
+        linux_cfg.seccomp = parse_seccomp_json_object(seccomp_json);
+    }
+
     return linux_cfg;
 }
 
+nlohmann::json serialize_seccomp_object(const OciSeccomp& profile) {
+    nlohmann::json seccomp_json = {
+        {"defaultAction", profile.default_action}
+    };
+    if (profile.default_errno_ret.has_value()) {
+        seccomp_json["defaultErrnoRet"] = *profile.default_errno_ret;
+    }
+    if (!profile.architectures.empty()) {
+        seccomp_json["architectures"] = profile.architectures;
+    }
+    nlohmann::json syscalls_json = nlohmann::json::array();
+    for (const OciSeccompSyscall& rule : profile.syscalls) {
+        nlohmann::json item = {
+            {"names", rule.names},
+            {"action", rule.action}
+        };
+        if (rule.errno_ret.has_value()) {
+            item["errnoRet"] = *rule.errno_ret;
+        }
+        if (!rule.args.empty()) {
+            nlohmann::json args_json = nlohmann::json::array();
+            for (const OciSeccompArg& arg : rule.args) {
+                nlohmann::json arg_obj = {
+                    {"index", arg.index},
+                    {"value", arg.value},
+                    {"op", arg.op}
+                };
+                if (arg.value_two != 0U || arg.op == "SCMP_CMP_MASKED_EQ") {
+                    arg_obj["valueTwo"] = arg.value_two;
+                }
+                args_json.push_back(std::move(arg_obj));
+            }
+            item["args"] = std::move(args_json);
+        }
+        syscalls_json.push_back(std::move(item));
+    }
+    seccomp_json["syscalls"] = std::move(syscalls_json);
+    return seccomp_json;
+}
+
+}
+
+std::vector<std::string> default_masked_paths() {
+    return {
+        "/proc/acpi",
+        "/proc/asound",
+        "/proc/kcore",
+        "/proc/keys",
+        "/proc/latency_stats",
+        "/proc/timer_list",
+        "/proc/timer_stats",
+        "/proc/sched_debug",
+        "/proc/scsi",
+        "/sys/firmware",
+        "/sys/devices/virtual/powercap"
+    };
+}
+
+std::vector<std::string> default_readonly_paths() {
+    return {
+        "/proc/bus",
+        "/proc/fs",
+        "/proc/irq",
+        "/proc/sys",
+        "/proc/sysrq-trigger"
+    };
+}
+
+std::optional<std::string> normalize_container_abs_path(std::string_view path) {
+    if (path.empty() || path.front() != '/' || contains_nul(path)) {
+        return std::nullopt;
+    }
+    std::string normalized;
+    normalized.reserve(path.size());
+    std::size_t pos = 0U;
+    while (pos < path.size()) {
+        while (pos < path.size() && path[pos] == '/') {
+            ++pos;
+        }
+        if (pos >= path.size()) {
+            break;
+        }
+        const std::size_t start = pos;
+        while (pos < path.size() && path[pos] != '/') {
+            ++pos;
+        }
+        const std::string_view segment = path.substr(start, pos - start);
+        if (segment == "..") {
+            return std::nullopt;
+        }
+        if (segment == ".") {
+            continue;
+        }
+        normalized.push_back('/');
+        normalized.append(segment);
+    }
+    if (normalized.empty()) {
+        return std::string("/");
+    }
+    return normalized;
+}
+
+bool is_valid_container_abs_path(std::string_view path) noexcept {
+    if (path.empty() || path.front() != '/' || contains_nul(path)) {
+        return false;
+    }
+    std::size_t pos = 0U;
+    while (pos < path.size()) {
+        while (pos < path.size() && path[pos] == '/') {
+            ++pos;
+        }
+        if (pos >= path.size()) {
+            break;
+        }
+        const std::size_t start = pos;
+        while (pos < path.size() && path[pos] != '/') {
+            ++pos;
+        }
+        if (path.substr(start, pos - start) == "..") {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<std::string> normalize_rlimit_type(std::string_view name) {
+    if (name.empty() || contains_nul(name)) {
+        return std::nullopt;
+    }
+    std::string upper;
+    upper.reserve(name.size() + 7U);
+    for (char ch : name) {
+        upper.push_back(ascii_toupper_oci(ch));
+    }
+    constexpr std::string_view kPrefix = "RLIMIT_";
+    if (upper.size() < kPrefix.size() || upper.compare(0U, kPrefix.size(), kPrefix) != 0) {
+        upper.insert(0U, kPrefix);
+    }
+    for (std::size_t idx = 0; idx < kRlimitTableCount; ++idx) {
+        if (kRlimitTable[idx].name == upper) {
+            return upper;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<int> parse_rlimit_type(std::string_view name) noexcept {
+    if (name.empty() || contains_nul(name)) {
+        return std::nullopt;
+    }
+    for (std::size_t idx = 0; idx < kRlimitTableCount; ++idx) {
+        if (kRlimitTable[idx].name == name) {
+            return kRlimitTable[idx].resource;
+        }
+    }
+    return std::nullopt;
+}
+
+void validate_rlimits(const std::vector<OciRlimit>& rlimits) {
+    std::vector<std::string_view> seen;
+    seen.reserve(rlimits.size());
+    for (const OciRlimit& rl : rlimits) {
+        if (contains_nul(rl.type) ||
+            !is_canonical_rlimit_format(rl.type) ||
+            !parse_rlimit_type(rl.type).has_value()) {
+            throw std::runtime_error(
+                "catbox: недопустимый или неизвестный тип rlimit: '" + rl.type + "'"
+            );
+        }
+        if (rl.soft > rl.hard) {
+            throw std::runtime_error(
+                "catbox: в rlimit '" + rl.type + "' значение soft (" + std::to_string(rl.soft) +
+                ") не может превышать hard (" + std::to_string(rl.hard) + ")"
+            );
+        }
+        for (std::string_view existing : seen) {
+            if (existing == rl.type) {
+                throw std::runtime_error(
+                    "catbox: дублирующийся тип rlimit в process.rlimits: '" + rl.type + "'"
+                );
+            }
+        }
+        seen.push_back(rl.type);
+    }
 }
 
 OciSpec default_oci_spec() {
@@ -545,18 +914,26 @@ OciSpec default_oci_spec() {
     caps.effective = {"CAP_AUDIT_WRITE", "CAP_KILL", "CAP_NET_BIND_SERVICE"};
     caps.permitted = {"CAP_AUDIT_WRITE", "CAP_KILL", "CAP_NET_BIND_SERVICE"};
     spec.process.capabilities = std::move(caps);
+    spec.process.rlimits = {
+        OciRlimit{"RLIMIT_NOFILE", 1024U, 1024U}
+    };
 
     spec.mounts = {
         {"/proc", "proc", "proc", {"nosuid", "noexec", "nodev"}},
-        {"/dev", "tmpfs", "tmpfs", {"nosuid", "strictatime", "mode=755", "size=65536k"}}
+        {"/dev", "tmpfs", "tmpfs", {"nosuid", "strictatime", "mode=755", "size=65536k"}},
+        {"/dev/shm", "tmpfs", "shm", {"nosuid", "noexec", "nodev", "mode=1777", "size=65536k"}}
     };
 
     spec.linux_config.namespaces = {
         {"pid", ""},
-        {"mount", ""},
+        {"network", ""},
+        {"ipc", ""},
         {"uts", ""},
-        {"ipc", ""}
+        {"mount", ""}
     };
+    spec.linux_config.masked_paths = default_masked_paths();
+    spec.linux_config.readonly_paths = default_readonly_paths();
+    spec.linux_config.seccomp = default_seccomp_profile();
 
     return spec;
 }
@@ -589,6 +966,18 @@ std::string serialize_oci_spec(const OciSpec& spec, int indent) {
             {"permitted", caps.permitted},
             {"ambient", caps.ambient}
         };
+    }
+
+    if (!spec.process.rlimits.empty()) {
+        nlohmann::json rlimits_json = nlohmann::json::array();
+        for (const OciRlimit& rl : spec.process.rlimits) {
+            rlimits_json.push_back({
+                {"type", rl.type},
+                {"hard", rl.hard},
+                {"soft", rl.soft}
+            });
+        }
+        process_json["rlimits"] = std::move(rlimits_json);
     }
 
     nlohmann::json mounts_json = nlohmann::json::array();
@@ -655,6 +1044,18 @@ std::string serialize_oci_spec(const OciSpec& spec, int indent) {
         }
     }
 
+    if (!spec.linux_config.masked_paths.empty()) {
+        linux_json["maskedPaths"] = spec.linux_config.masked_paths;
+    }
+
+    if (!spec.linux_config.readonly_paths.empty()) {
+        linux_json["readonlyPaths"] = spec.linux_config.readonly_paths;
+    }
+
+    if (spec.linux_config.seccomp.has_value()) {
+        linux_json["seccomp"] = serialize_seccomp_object(*spec.linux_config.seccomp);
+    }
+
     const nlohmann::json root_json = {
         {"ociVersion", spec.oci_version},
         {"process", std::move(process_json)},
@@ -698,7 +1099,7 @@ OciSpec parse_oci_spec(std::string_view json_text) {
     }
     spec.root = parse_root_object(doc.at("root"));
 
-    if (doc.contains("mounts")) {
+    if (doc.contains("mounts") && !doc.at("mounts").is_null()) {
         spec.mounts = parse_mounts_array(doc.at("mounts"));
     }
 
@@ -728,6 +1129,19 @@ OciSpec load_oci_spec_file(const std::filesystem::path& file_path) {
         );
     }
 
+    constexpr std::uintmax_t kMaxOciSpecFileBytes = 4ULL * 1024ULL * 1024ULL;
+    const std::uintmax_t file_bytes = std::filesystem::file_size(file_path, ec);
+    if (ec) {
+        throw std::runtime_error(
+            "catbox: не удалось определить размер файла OCI-спецификации '" + file_path.string() + "'"
+        );
+    }
+    if (file_bytes > kMaxOciSpecFileBytes) {
+        throw std::runtime_error(
+            "catbox: файл OCI-спецификации превышает допустимый размер 4 MiB: '" + file_path.string() + "'"
+        );
+    }
+
     std::ifstream in(file_path, std::ios::binary);
     if (!in.is_open()) {
         throw std::runtime_error(
@@ -735,10 +1149,18 @@ OciSpec load_oci_spec_file(const std::filesystem::path& file_path) {
         );
     }
 
-    const std::string content(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>()
-    );
+    std::string content;
+    content.reserve(static_cast<std::size_t>(file_bytes));
+    char chunk[8192];
+    while (in.read(chunk, sizeof(chunk)) || in.gcount() > 0) {
+        const std::size_t got = static_cast<std::size_t>(in.gcount());
+        if (content.size() + got > static_cast<std::size_t>(kMaxOciSpecFileBytes)) {
+            throw std::runtime_error(
+                "catbox: файл OCI-спецификации превышает допустимый размер 4 MiB: '" + file_path.string() + "'"
+            );
+        }
+        content.append(chunk, got);
+    }
     if (in.bad()) {
         throw std::runtime_error(
             "catbox: ошибка чтения файла OCI-спецификации '" + file_path.string() + "'"
@@ -846,6 +1268,12 @@ ContainerConfig container_config_from_oci_spec(const OciSpec& spec, const std::f
                 "catbox: подключение к существующим пространствам имён через linux.namespaces[].path пока не поддерживается"
             );
         }
+        if (!is_supported_runtime_namespace_type(ns_entry.type)) {
+            throw std::runtime_error(
+                "catbox: тип пространства имён linux.namespaces '" + ns_entry.type +
+                "' пока не поддерживается рантаймом"
+            );
+        }
     }
 
     std::filesystem::path root_p(spec.root.path);
@@ -866,7 +1294,85 @@ ContainerConfig container_config_from_oci_spec(const OciSpec& spec, const std::f
         ? spec.process.capabilities
         : default_oci_capabilities();
     config.no_new_privileges = spec.process.no_new_privileges;
+    config.rlimits = spec.process.rlimits;
+    config.masked_paths.reserve(spec.linux_config.masked_paths.size());
+    for (const std::string& masked : spec.linux_config.masked_paths) {
+        const std::optional<std::string> norm = normalize_container_abs_path(masked);
+        if (norm.has_value() && *norm != "/") {
+            bool duplicate = false;
+            for (const std::string& existing : config.masked_paths) {
+                if (existing == *norm) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                config.masked_paths.push_back(*norm);
+            }
+        }
+    }
+    config.readonly_paths.reserve(spec.linux_config.readonly_paths.size());
+    for (const std::string& ro_path : spec.linux_config.readonly_paths) {
+        const std::optional<std::string> norm = normalize_container_abs_path(ro_path);
+        if (norm.has_value()) {
+            bool duplicate = false;
+            for (const std::string& existing : config.readonly_paths) {
+                if (existing == *norm) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                config.readonly_paths.push_back(*norm);
+            }
+        }
+    }
+    config.seccomp = spec.linux_config.seccomp;
     config.container_id = extract_container_id_from_cgroups_path(spec.linux_config.cgroups_path);
+
+    bool has_network_ns = false;
+    for (const OciNamespace& ns_entry : spec.linux_config.namespaces) {
+        if (ns_entry.type == "network") {
+            has_network_ns = true;
+            break;
+        }
+    }
+    config.network_mode = has_network_ns ? NetworkMode::None : NetworkMode::Host;
+
+    config.mount_dev_shm = false;
+    config.shm_size_bytes = 64ULL * 1024ULL * 1024ULL;
+    for (const OciMount& mount_entry : spec.mounts) {
+        const std::optional<std::string> norm_dest =
+            normalize_container_abs_path(mount_entry.destination);
+        if (!norm_dest.has_value()) {
+            throw std::runtime_error(
+                "catbox: недопустимый путь назначения mounts[]: '" + mount_entry.destination + "'"
+            );
+        }
+        if (*norm_dest == "/proc" && (mount_entry.type == "proc" || mount_entry.type.empty())) {
+            continue;
+        }
+        if (*norm_dest == "/dev" && (mount_entry.type == "tmpfs" || mount_entry.type.empty())) {
+            continue;
+        }
+        if (*norm_dest == "/dev/shm" && mount_entry.type == "tmpfs") {
+            config.mount_dev_shm = true;
+            for (const std::string& opt : mount_entry.options) {
+                if (opt.size() >= 5U && opt.compare(0U, 5U, "size=") == 0) {
+                    const std::optional<std::uint64_t> parsed_size =
+                        parse_memory_limit(std::string_view(opt).substr(5U));
+                    if (parsed_size.has_value()) {
+                        config.shm_size_bytes = *parsed_size;
+                    }
+                }
+            }
+            continue;
+        }
+        throw std::runtime_error(
+            "catbox: монтирование mounts[] '" + mount_entry.destination +
+            "' (type='" + mount_entry.type + "') пока не поддерживается рантаймом"
+        );
+    }
 
     if (spec.linux_config.resources.has_value()) {
         const OciLinuxResources& res = *spec.linux_config.resources;

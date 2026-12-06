@@ -24,6 +24,7 @@ struct OciProcess {
     std::vector<std::string> env;
     std::string cwd = "/";
     std::optional<OciCapabilities> capabilities;
+    std::vector<OciRlimit> rlimits;
     bool no_new_privileges = true;
 };
 
@@ -67,6 +68,9 @@ struct OciLinux {
     std::vector<OciNamespace> namespaces;
     std::optional<OciLinuxResources> resources;
     std::string cgroups_path;
+    std::vector<std::string> masked_paths;
+    std::vector<std::string> readonly_paths;
+    std::optional<OciSeccomp> seccomp;
 };
 
 struct OciSpec {
@@ -77,6 +81,14 @@ struct OciSpec {
     std::vector<OciMount> mounts;
     OciLinux linux_config;
 };
+
+std::vector<std::string> default_masked_paths();
+std::vector<std::string> default_readonly_paths();
+std::optional<std::string> normalize_container_abs_path(std::string_view path);
+bool is_valid_container_abs_path(std::string_view path) noexcept;
+std::optional<int> parse_rlimit_type(std::string_view name) noexcept;
+std::optional<std::string> normalize_rlimit_type(std::string_view name);
+void validate_rlimits(const std::vector<OciRlimit>& rlimits);
 
 OciSpec default_oci_spec();
 std::string serialize_oci_spec(const OciSpec& spec, int indent = 2);

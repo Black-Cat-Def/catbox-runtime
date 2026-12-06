@@ -1126,20 +1126,32 @@ void test_oci_default_spec_and_serialization() {
         CATBOX_EXPECT(spec.process.capabilities->inheritable.empty());
         CATBOX_EXPECT(spec.process.capabilities->ambient.empty());
     }
-    CATBOX_EXPECT(spec.mounts.size() == 2U);
-    if (spec.mounts.size() == 2U) {
+    CATBOX_EXPECT(spec.process.rlimits.size() == 1U);
+    if (spec.process.rlimits.size() == 1U) {
+        CATBOX_EXPECT(spec.process.rlimits[0].type == "RLIMIT_NOFILE");
+        CATBOX_EXPECT(spec.process.rlimits[0].soft == std::uint64_t{1024});
+        CATBOX_EXPECT(spec.process.rlimits[0].hard == std::uint64_t{1024});
+    }
+    CATBOX_EXPECT(spec.mounts.size() == 3U);
+    if (spec.mounts.size() == 3U) {
         CATBOX_EXPECT(spec.mounts[0].destination == "/proc");
         CATBOX_EXPECT(spec.mounts[0].type == "proc");
         CATBOX_EXPECT(spec.mounts[1].destination == "/dev");
         CATBOX_EXPECT(spec.mounts[1].type == "tmpfs");
+        CATBOX_EXPECT(spec.mounts[2].destination == "/dev/shm");
+        CATBOX_EXPECT(spec.mounts[2].type == "tmpfs");
     }
-    CATBOX_EXPECT(spec.linux_config.namespaces.size() == 4U);
-    if (spec.linux_config.namespaces.size() == 4U) {
+    CATBOX_EXPECT(spec.linux_config.namespaces.size() == 5U);
+    if (spec.linux_config.namespaces.size() == 5U) {
         CATBOX_EXPECT(spec.linux_config.namespaces[0].type == "pid");
-        CATBOX_EXPECT(spec.linux_config.namespaces[1].type == "mount");
-        CATBOX_EXPECT(spec.linux_config.namespaces[2].type == "uts");
-        CATBOX_EXPECT(spec.linux_config.namespaces[3].type == "ipc");
+        CATBOX_EXPECT(spec.linux_config.namespaces[1].type == "network");
+        CATBOX_EXPECT(spec.linux_config.namespaces[2].type == "ipc");
+        CATBOX_EXPECT(spec.linux_config.namespaces[3].type == "uts");
+        CATBOX_EXPECT(spec.linux_config.namespaces[4].type == "mount");
     }
+    CATBOX_EXPECT(spec.linux_config.masked_paths == catbox::default_masked_paths());
+    CATBOX_EXPECT(spec.linux_config.readonly_paths == catbox::default_readonly_paths());
+    CATBOX_EXPECT(spec.linux_config.seccomp.has_value());
 
     const std::string formatted = catbox::serialize_oci_spec(spec);
     const nlohmann::json parsed_json = nlohmann::json::parse(formatted);
@@ -1148,7 +1160,11 @@ void test_oci_default_spec_and_serialization() {
     CATBOX_EXPECT(parsed_json.at("root").at("path") == "rootfs");
     CATBOX_EXPECT(parsed_json.at("process").at("args") == nlohmann::json::array({"/bin/sh"}));
     CATBOX_EXPECT(parsed_json.at("process").at("noNewPrivileges") == true);
-    CATBOX_EXPECT(parsed_json.at("linux").at("namespaces").size() == 4U);
+    CATBOX_EXPECT(parsed_json.at("process").at("rlimits").size() == 1U);
+    CATBOX_EXPECT(parsed_json.at("linux").at("namespaces").size() == 5U);
+    CATBOX_EXPECT(parsed_json.at("linux").at("maskedPaths").size() == 11U);
+    CATBOX_EXPECT(parsed_json.at("linux").at("readonlyPaths").size() == 5U);
+    CATBOX_EXPECT(parsed_json.at("linux").contains("seccomp"));
     CATBOX_EXPECT(!parsed_json.at("linux").contains("resources"));
 
     const catbox::OciSpec round_trip = catbox::parse_oci_spec(formatted);
@@ -1164,8 +1180,12 @@ void test_oci_default_spec_and_serialization() {
     CATBOX_EXPECT(round_trip.process.cwd == spec.process.cwd);
     CATBOX_EXPECT(round_trip.process.no_new_privileges == spec.process.no_new_privileges);
     CATBOX_EXPECT(round_trip.process.capabilities.has_value() == spec.process.capabilities.has_value());
+    CATBOX_EXPECT(round_trip.process.rlimits.size() == spec.process.rlimits.size());
     CATBOX_EXPECT(round_trip.mounts.size() == spec.mounts.size());
     CATBOX_EXPECT(round_trip.linux_config.namespaces.size() == spec.linux_config.namespaces.size());
+    CATBOX_EXPECT(round_trip.linux_config.masked_paths == spec.linux_config.masked_paths);
+    CATBOX_EXPECT(round_trip.linux_config.readonly_paths == spec.linux_config.readonly_paths);
+    CATBOX_EXPECT(round_trip.linux_config.seccomp.has_value() == spec.linux_config.seccomp.has_value());
 
     const std::string compact = catbox::serialize_oci_spec(spec, -1);
     CATBOX_EXPECT(compact.find('\n') == std::string::npos);
@@ -1293,11 +1313,64 @@ void test_oci_spec_parsing_custom() {
     const std::string null_res_json = R"({
         "ociVersion": "1.0.2",
         "root": { "path": "rootfs" },
-        "process": { "args": ["/bin/sh"] },
-        "linux": { "resources": null }
+        "process": {
+            "args": ["/bin/sh"],
+            "env": null,
+            "rlimits": null,
+            "capabilities": {
+                "bounding": null,
+                "effective": ["CAP_KILL"],
+                "permitted": ["CAP_KILL"]
+            }
+        },
+        "mounts": null,
+        "linux": {
+            "namespaces": null,
+            "resources": null,
+            "maskedPaths": null,
+            "readonlyPaths": null,
+            "seccomp": null
+        }
     })";
     const catbox::OciSpec null_res = catbox::parse_oci_spec(null_res_json);
     CATBOX_EXPECT(!null_res.linux_config.resources.has_value());
+    CATBOX_EXPECT(null_res.process.env.empty());
+    CATBOX_EXPECT(null_res.process.rlimits.empty());
+    CATBOX_EXPECT(null_res.process.capabilities.has_value());
+    if (null_res.process.capabilities.has_value()) {
+        CATBOX_EXPECT(null_res.process.capabilities->bounding.empty());
+        CATBOX_EXPECT(null_res.process.capabilities->effective == std::vector<std::string>{"CAP_KILL"});
+    }
+    CATBOX_EXPECT(null_res.mounts.empty());
+    CATBOX_EXPECT(null_res.linux_config.namespaces.empty());
+    CATBOX_EXPECT(null_res.linux_config.masked_paths.empty());
+    CATBOX_EXPECT(null_res.linux_config.readonly_paths.empty());
+    CATBOX_EXPECT(!null_res.linux_config.seccomp.has_value());
+
+    const std::string null_mount_opts_json = R"({
+        "ociVersion": "1.0.2",
+        "hostname": null,
+        "root": { "path": "rootfs", "readonly": null },
+        "process": {
+            "terminal": null,
+            "cwd": null,
+            "noNewPrivileges": null,
+            "user": { "uid": null, "gid": null },
+            "args": ["/bin/sh"]
+        },
+        "mounts": [{ "destination": "/proc", "type": "proc", "source": "proc", "options": null }],
+        "linux": { "cgroupsPath": null }
+    })";
+    const catbox::OciSpec null_mount_opts = catbox::parse_oci_spec(null_mount_opts_json);
+    CATBOX_EXPECT(null_mount_opts.hostname == "catbox");
+    CATBOX_EXPECT(!null_mount_opts.root.readonly);
+    CATBOX_EXPECT(null_mount_opts.process.cwd == "/");
+    CATBOX_EXPECT(null_mount_opts.process.user.uid == 0U);
+    CATBOX_EXPECT(null_mount_opts.process.user.gid == 0U);
+    CATBOX_EXPECT(null_mount_opts.mounts.size() == 1U);
+    if (null_mount_opts.mounts.size() == 1U) {
+        CATBOX_EXPECT(null_mount_opts.mounts[0].options.empty());
+    }
 }
 
 void test_oci_spec_parsing_errors() {
@@ -1413,6 +1486,23 @@ void test_oci_spec_file_io() {
         threw_file_parent = true;
     }
     CATBOX_EXPECT(threw_file_parent);
+
+    const std::filesystem::path huge_spec = tmp_dir / "huge_config.json";
+    {
+        std::ofstream out(huge_spec, std::ios::binary);
+        const std::string chunk(65536U, ' ');
+        for (std::size_t i = 0; i < 65U; ++i) {
+            out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        }
+    }
+    bool threw_huge_oci = false;
+    try {
+        (void)catbox::load_oci_spec_file(huge_spec);
+    } catch (const std::runtime_error&) {
+        threw_huge_oci = true;
+    }
+    std::filesystem::remove(huge_spec, ec);
+    CATBOX_EXPECT(threw_huge_oci);
 }
 
 void test_spec_cli_parsing_valid() {
@@ -1567,6 +1657,13 @@ void test_oci_bundle_to_container_config() {
         CATBOX_EXPECT(!cfg.memory_limit_bytes.has_value());
         CATBOX_EXPECT(!cfg.cpu_limit.has_value());
         CATBOX_EXPECT(!cfg.pids_limit.has_value());
+        CATBOX_EXPECT(cfg.network_mode == catbox::NetworkMode::None);
+        CATBOX_EXPECT(cfg.mount_dev_shm);
+        CATBOX_EXPECT(cfg.shm_size_bytes == std::uint64_t{65536} * 1024U);
+        CATBOX_EXPECT(cfg.rlimits.size() == 1U);
+        CATBOX_EXPECT(cfg.masked_paths.size() == 11U);
+        CATBOX_EXPECT(cfg.readonly_paths.size() == 5U);
+        CATBOX_EXPECT(cfg.seccomp.has_value());
     }
 
     {
@@ -1642,10 +1739,46 @@ void test_oci_bundle_to_container_config() {
 
     {
         catbox::OciSpec bad_ns = catbox::default_oci_spec();
-        bad_ns.linux_config.namespaces.push_back({"network", "/proc/1/ns/net"});
+        bad_ns.linux_config.namespaces.push_back({"cgroup", "/proc/1/ns/cgroup"});
         bool threw = false;
         try {
             (void)catbox::container_config_from_oci_spec(bad_ns, bundle_dir);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CATBOX_EXPECT(threw);
+    }
+
+    {
+        catbox::OciSpec dup_ns = catbox::default_oci_spec();
+        dup_ns.linux_config.namespaces.push_back({"pid", ""});
+        bool threw = false;
+        try {
+            (void)catbox::container_config_from_oci_spec(dup_ns, bundle_dir);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CATBOX_EXPECT(threw);
+    }
+
+    for (const char* unsup_ns : {"user", "cgroup", "time"}) {
+        catbox::OciSpec ns_spec = catbox::default_oci_spec();
+        ns_spec.linux_config.namespaces.push_back({unsup_ns, ""});
+        bool threw = false;
+        try {
+            (void)catbox::container_config_from_oci_spec(ns_spec, bundle_dir);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CATBOX_EXPECT(threw);
+    }
+
+    {
+        catbox::OciSpec bad_mount = catbox::default_oci_spec();
+        bad_mount.mounts.push_back({"/data", "bind", "/srv/data", {"ro"}});
+        bool threw = false;
+        try {
+            (void)catbox::container_config_from_oci_spec(bad_mount, bundle_dir);
         } catch (const std::runtime_error&) {
             threw = true;
         }
@@ -2851,6 +2984,53 @@ void test_seccomp_engine() {
     }
 
     {
+        catbox::OciSeccomp allowlist;
+        allowlist.default_action = "SCMP_ACT_ERRNO";
+        allowlist.default_errno_ret = 1U;
+        catbox::OciSeccompSyscall allow_rule;
+        allow_rule.action = "SCMP_ACT_ALLOW";
+        allow_rule.names = {
+            "read", "write", "openat", "close", "fstat", "mmap", "mprotect", "munmap",
+            "brk", "rt_sigaction", "rt_sigprocmask", "ioctl", "access", "pipe2", "dup2",
+            "getpid", "clone", "execve", "exit", "exit_group", "wait4", "uname", "fcntl",
+            "getcwd", "chdir", "getuid", "getgid", "geteuid", "getegid", "futex", "getrandom",
+            "foreign_arch_fake_syscall"
+        };
+        allowlist.syscalls.push_back(allow_rule);
+        const auto prog = catbox::compile_seccomp_bpf(allowlist);
+        CATBOX_EXPECT(prog.size() <= 4096U);
+        if (nr_read.has_value() && nr_mount.has_value()) {
+            CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(prog, *nr_read, native_arch, zero_args) == 0x7fff0000U);
+            CATBOX_EXPECT(catbox::evaluate_seccomp_bpf(prog, *nr_mount, native_arch, zero_args) == (0x00050000U | 1U));
+        }
+    }
+
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"seccomp":{"defaultAction":"SCMP_ACT_BAD"}}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"seccomp":{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":[],"action":"SCMP_ACT_ERRNO"}]}}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"seccomp":{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["UPPER"],"action":"SCMP_ACT_ERRNO"}]}}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"seccomp":{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["read"],"action":"SCMP_ACT_ERRNO","args":[{"index":6,"value":0,"op":"SCMP_CMP_EQ"}]}]}}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"seccomp":{"defaultAction":"SCMP_ACT_NOTIFY"}}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"seccomp":{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["read"],"action":"SCMP_ACT_NOTIFY"}]}}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"seccomp":{"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":4096}}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"]},"linux":{"seccomp":{"defaultAction":"SCMP_ACT_TRACE","defaultErrnoRet":65536}}})"
+    ));
+
+    {
         const catbox::OciSeccomp wrapped = catbox::parse_seccomp_profile_json(
             R"({"seccomp":{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[
                 {"names":["read"],"action":"SCMP_ACT_KILL_PROCESS"},
@@ -2938,6 +3118,96 @@ void test_seccomp_engine() {
     }
 }
 
+void test_oci_stage5_paths_and_rlimits() {
+    CATBOX_EXPECT(catbox::is_valid_container_abs_path("/proc/kcore"));
+    CATBOX_EXPECT(catbox::is_valid_container_abs_path("/sys/firmware"));
+    CATBOX_EXPECT(catbox::is_valid_container_abs_path("/a/.hidden/file"));
+    CATBOX_EXPECT(!catbox::is_valid_container_abs_path(""));
+    CATBOX_EXPECT(!catbox::is_valid_container_abs_path("proc/kcore"));
+    CATBOX_EXPECT(!catbox::is_valid_container_abs_path("/proc/../etc/passwd"));
+    CATBOX_EXPECT(!catbox::is_valid_container_abs_path("/proc/.."));
+    CATBOX_EXPECT(!catbox::is_valid_container_abs_path(std::string_view("/proc\0/kcore", 12)));
+
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/") == std::optional<std::string>("/"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("//") == std::optional<std::string>("/"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/.") == std::optional<std::string>("/"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/./") == std::optional<std::string>("/"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/proc/kcore/") == std::optional<std::string>("/proc/kcore"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/proc/./kcore//") == std::optional<std::string>("/proc/kcore"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/a/.hidden/file") == std::optional<std::string>("/a/.hidden/file"));
+    CATBOX_EXPECT(!catbox::normalize_container_abs_path("/proc/../etc").has_value());
+    CATBOX_EXPECT(!catbox::normalize_container_abs_path("proc/kcore").has_value());
+    CATBOX_EXPECT(!catbox::normalize_container_abs_path("").has_value());
+
+    CATBOX_EXPECT(catbox::normalize_rlimit_type("nofile") == std::optional<std::string>("RLIMIT_NOFILE"));
+    CATBOX_EXPECT(catbox::normalize_rlimit_type("RLIMIT_CORE") == std::optional<std::string>("RLIMIT_CORE"));
+    CATBOX_EXPECT(!catbox::normalize_rlimit_type("unknown").has_value());
+    CATBOX_EXPECT(catbox::parse_rlimit_type("RLIMIT_NOFILE").has_value());
+    CATBOX_EXPECT(!catbox::parse_rlimit_type("nofile").has_value());
+
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"rlimits":[{"type":"RLIMIT_NOFILE","soft":2048,"hard":1024}]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"rlimits":[{"type":"nofile","soft":10,"hard":10}]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"rlimits":[{"type":"RLIMIT_NOFILE","soft":10,"hard":10},{"type":"RLIMIT_NOFILE","soft":20,"hard":20}]}})"
+    ));
+
+    const std::string shm_spec_json = R"({
+        "ociVersion": "1.0.2",
+        "root": { "path": "rootfs" },
+        "process": { "args": ["/bin/true"] },
+        "mounts": [
+            { "destination": "/proc", "type": "proc", "source": "proc" },
+            { "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "size=8M"] }
+        ],
+        "linux": {
+            "maskedPaths": ["/proc/kcore", "/proc/kcore/", "/proc/./kcore"],
+            "readonlyPaths": ["/proc/sys", "/proc/sys/"]
+        }
+    })";
+    const catbox::OciSpec shm_spec = catbox::parse_oci_spec(shm_spec_json);
+    const catbox::ContainerConfig shm_cfg =
+        catbox::container_config_from_oci_spec(shm_spec, std::filesystem::temp_directory_path());
+    CATBOX_EXPECT(shm_cfg.mount_dev_shm);
+    CATBOX_EXPECT(shm_cfg.shm_size_bytes == std::uint64_t{8} * 1024U * 1024U);
+    CATBOX_EXPECT(shm_cfg.masked_paths == std::vector<std::string>{"/proc/kcore"});
+    CATBOX_EXPECT(shm_cfg.readonly_paths == std::vector<std::string>{"/proc/sys"});
+
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"mounts":[{"destination":"/dev/shm","type":"tmpfs","source":"shm","options":["size=bad"]}]})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"mounts":[{"destination":"/dev/shm/","type":"tmpfs","source":"shm","options":["size=bad"]}]})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"mounts":[{"destination":"/proc/../etc","type":"proc","source":"proc"}]})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"],"cwd":"/tmp/../etc"}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/proc/../etc"]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/"]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["//"]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/."]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/./"]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"readonlyPaths":["proc/sys"]}})"
+    ));
+}
+
 }
 
 int main() {
@@ -2977,6 +3247,7 @@ int main() {
     test_capabilities_parsing_and_resolution();
     test_cli_capabilities_flags();
     test_cli_no_new_privileges_flags();
+    test_oci_stage5_paths_and_rlimits();
     test_seccomp_engine();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";
