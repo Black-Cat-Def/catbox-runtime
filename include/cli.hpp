@@ -48,6 +48,8 @@ std::optional<UserSpec> parse_user_spec(std::string_view text);
 std::optional<std::uint64_t> parse_memory_limit(std::string_view text);
 std::optional<CpuLimit> parse_cpu_limit(std::string_view text);
 std::optional<std::uint64_t> parse_pids_limit(std::string_view text);
+std::optional<NetworkMode> parse_network_mode(std::string_view text) noexcept;
+std::optional<OciRlimit> parse_rlimit_spec(std::string_view text);
 ParseResult parse_run_args(const std::vector<std::string_view>& args);
 SpecParseResult parse_spec_args(const std::vector<std::string_view>& args);
 

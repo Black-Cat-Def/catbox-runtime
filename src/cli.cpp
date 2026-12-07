@@ -2,12 +2,14 @@
 #include "capabilities.hpp"
 #include "cgroup.hpp"
 #include "oci.hpp"
+#include "seccomp.hpp"
 #include <climits>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <utility>
 
@@ -137,6 +139,56 @@ std::optional<std::uint32_t> parse_u32_decimal(std::string_view part) noexcept {
     return static_cast<std::uint32_t>(value);
 }
 
+std::optional<std::uint64_t> parse_rlimit_value(std::string_view text) noexcept {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    if (equals_ignore_case(text, "unlimited") ||
+        equals_ignore_case(text, "infinity") ||
+        text == "-1") {
+        return static_cast<std::uint64_t>(RLIM_INFINITY);
+    }
+    constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t value = 0;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return std::nullopt;
+        }
+        const std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+        if (value > (kMaxU64 - digit) / 10U) {
+            return std::nullopt;
+        }
+        value = value * 10U + digit;
+    }
+    return value;
+}
+
+void upsert_rlimit(std::vector<OciRlimit>& target, const OciRlimit& item) {
+    for (OciRlimit& existing : target) {
+        if (existing.type == item.type) {
+            existing.soft = item.soft;
+            existing.hard = item.hard;
+            return;
+        }
+    }
+    target.push_back(item);
+}
+
+void append_unique_paths(std::vector<std::string>& target, const std::vector<std::string>& extra) {
+    for (const std::string& path : extra) {
+        bool found = false;
+        for (const std::string& existing : target) {
+            if (existing == path) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            target.push_back(path);
+        }
+    }
+}
+
 }
 
 void print_help() {
@@ -162,11 +214,18 @@ void print_run_help() {
               << "  --id <ID>, --id=<ID>                          Идентификатор контейнера и группы cgroups v2 (по умолчанию: cg-<PID>)\n"
               << "  --hostname <NAME>, --hostname=<NAME>          Имя хоста в UTS-пространстве имён (по умолчанию: catbox)\n"
               << "  --user <UID[:GID]>, -u <UID[:GID]>            Числовые UID и GID процесса контейнера (по умолчанию: 0:0)\n"
+              << "  --net <none|host>, --net=<none|host>          Режим сетевого пространства имён (none: CLONE_NEWNET + lo, host: сеть хоста)\n"
               << "  --memory <LIMIT>, --memory=<LIMIT>            Лимит оперативной памяти memory.max (например: 64M, 512MiB, 1G)\n"
               << "  --cpu <CORES>, --cpu=<CORES>                  Лимит процессорного времени cpu.max в ядрах (например: 0.5, 1, 2.5)\n"
               << "  --pids <COUNT>, --pids=<COUNT>                Максимальное число процессов/потоков pids.max (1..4194304)\n"
+              << "  --shm-size <LIMIT>, --shm-size=<LIMIT>        Размер tmpfs /dev/shm (например: 16M, 64M; по умолчанию: 64M)\n"
+              << "  --rlimit <TYPE=SOFT[:HARD]>                   Ограничение ресурса процесса setrlimit (например: nofile=1024:4096, core=0)\n"
               << "  --cap-drop <CAP|ALL>, --cap-drop=<CAP|ALL>    Удалить capability из контейнера (флаг можно повторять)\n"
               << "  --cap-add <CAP|ALL>, --cap-add=<CAP|ALL>      Добавить capability в контейнер (флаг можно повторять)\n"
+              << "  --seccomp <FILE>, --seccomp=<FILE>            Загрузить JSON-профиль фильтрации системных вызовов seccomp\n"
+              << "  --no-seccomp                                  Отключить фильтр системных вызовов seccomp\n"
+              << "  --mask-path <PATH>, --mask-path=<PATH>        Замаскировать путь внутри контейнера (/dev/null или пустая ro tmpfs)\n"
+              << "  --readonly-path <PATH>                        Перемонтировать путь внутри контейнера в режим только для чтения\n"
               << "  --no-new-privileges                           Запретить повышение привилегий (по умолчанию для --rootfs)\n"
               << "  --allow-new-privileges                        Разрешить повышение привилегий (отключает PR_SET_NO_NEW_PRIVS)\n"
               << "  --stats                                       Вывести сводную статистику ресурсов в stderr после завершения\n"
@@ -190,7 +249,7 @@ void print_spec_help() {
 }
 
 void print_version() {
-    std::cout << "catbox 0.1.0 (Linux C++17 container runtime)\n";
+    std::cout << "catbox 0.2.0 (Linux C++17 container runtime)\n";
 }
 
 bool has_root_privileges() {
@@ -387,6 +446,47 @@ std::optional<std::uint64_t> parse_pids_limit(std::string_view text) {
     return value;
 }
 
+std::optional<NetworkMode> parse_network_mode(std::string_view text) noexcept {
+    if (equals_ignore_case(text, "none")) {
+        return NetworkMode::None;
+    }
+    if (equals_ignore_case(text, "host")) {
+        return NetworkMode::Host;
+    }
+    return std::nullopt;
+}
+
+std::optional<OciRlimit> parse_rlimit_spec(std::string_view text) {
+    const std::size_t eq_pos = text.find('=');
+    if (eq_pos == std::string_view::npos || eq_pos == 0U || eq_pos + 1U >= text.size()) {
+        return std::nullopt;
+    }
+    const std::optional<std::string> canonical_type = normalize_rlimit_type(text.substr(0U, eq_pos));
+    if (!canonical_type.has_value()) {
+        return std::nullopt;
+    }
+
+    const std::string_view value_part = text.substr(eq_pos + 1U);
+    const std::size_t colon_pos = value_part.find(':');
+    if (colon_pos == std::string_view::npos) {
+        const std::optional<std::uint64_t> limit = parse_rlimit_value(value_part);
+        if (!limit.has_value()) {
+            return std::nullopt;
+        }
+        return OciRlimit{*canonical_type, *limit, *limit};
+    }
+
+    if (value_part.find(':', colon_pos + 1U) != std::string_view::npos) {
+        return std::nullopt;
+    }
+    const std::optional<std::uint64_t> soft = parse_rlimit_value(value_part.substr(0U, colon_pos));
+    const std::optional<std::uint64_t> hard = parse_rlimit_value(value_part.substr(colon_pos + 1U));
+    if (!soft.has_value() || !hard.has_value() || *soft > *hard) {
+        return std::nullopt;
+    }
+    return OciRlimit{*canonical_type, *hard, *soft};
+}
+
 ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     ContainerConfig config;
     bool has_bundle = false;
@@ -396,12 +496,20 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
     bool has_id = false;
     bool has_no_new_privs = false;
     bool has_allow_new_privs = false;
+    bool has_no_seccomp = false;
+    bool has_seccomp_file = false;
+    std::string_view seccomp_file_path;
     bool has_stats = false;
     bool has_stats_json = false;
     std::optional<UserSpec> cli_user;
+    std::optional<NetworkMode> cli_net;
     std::optional<std::uint64_t> cli_memory;
     std::optional<CpuLimit> cli_cpu;
     std::optional<std::uint64_t> cli_pids;
+    std::optional<std::uint64_t> cli_shm_size;
+    std::vector<OciRlimit> cli_rlimits;
+    std::vector<std::string> cli_mask_paths;
+    std::vector<std::string> cli_readonly_paths;
     std::vector<std::string> cap_drop_list;
     std::vector<std::string> cap_add_list;
     std::vector<std::string> cli_command;
@@ -494,6 +602,95 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             continue;
         }
 
+        match = parse_value_option(args, i, "--net", "--net=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            const std::optional<NetworkMode> parsed_net = parse_network_mode(value);
+            if (!parsed_net.has_value()) {
+                std::cerr << "catbox: недопустимый режим сети '" << value
+                          << "' (ожидается none или host)\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            cli_net = parsed_net;
+            continue;
+        }
+
+        match = parse_value_option(args, i, "--shm-size", "--shm-size=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            const std::optional<std::uint64_t> parsed_shm = parse_memory_limit(value);
+            if (!parsed_shm.has_value()) {
+                std::cerr << "catbox: недопустимый размер /dev/shm '" << value
+                          << "' (ожидается размер >= 4096 байт, например: 16M, 64M)\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            cli_shm_size = parsed_shm;
+            continue;
+        }
+
+        match = parse_value_option(args, i, "--rlimit", "--rlimit=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            const std::optional<OciRlimit> parsed_rl = parse_rlimit_spec(value);
+            if (!parsed_rl.has_value()) {
+                std::cerr << "catbox: недопустимое ограничение --rlimit '" << value
+                          << "' (ожидается TYPE=SOFT[:HARD], где soft <= hard, например: nofile=1024:4096)\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            upsert_rlimit(cli_rlimits, *parsed_rl);
+            continue;
+        }
+
+        match = parse_value_option(args, i, "--seccomp", "--seccomp=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            if (value.empty()) {
+                std::cerr << "catbox: путь --seccomp не может быть пустым\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            has_seccomp_file = true;
+            seccomp_file_path = value;
+            continue;
+        }
+
+        match = parse_value_option(args, i, "--mask-path", "--mask-path=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            const std::optional<std::string> normalized = normalize_container_abs_path(value);
+            if (!normalized.has_value() || *normalized == "/") {
+                std::cerr << "catbox: недопустимый путь --mask-path '" << value
+                          << "' (ожидается абсолютный не-корневой путь без '..')\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            cli_mask_paths.push_back(*normalized);
+            continue;
+        }
+
+        match = parse_value_option(args, i, "--readonly-path", "--readonly-path=", value);
+        if (match == OptionMatch::MissingValue) {
+            return {ParseStatus::Error, std::nullopt};
+        }
+        if (match == OptionMatch::Matched) {
+            const std::optional<std::string> normalized = normalize_container_abs_path(value);
+            if (!normalized.has_value()) {
+                std::cerr << "catbox: недопустимый путь --readonly-path '" << value
+                          << "' (ожидается абсолютный путь без '..')\n";
+                return {ParseStatus::Error, std::nullopt};
+            }
+            cli_readonly_paths.push_back(*normalized);
+            continue;
+        }
+
         match = parse_value_option(args, i, "--memory", "--memory=", value);
         if (match == OptionMatch::MissingValue) {
             return {ParseStatus::Error, std::nullopt};
@@ -566,6 +763,9 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
         } else if (arg == "--allow-new-privileges") {
             has_allow_new_privs = true;
             ++i;
+        } else if (arg == "--no-seccomp") {
+            has_no_seccomp = true;
+            ++i;
         } else if (arg == "--stats") {
             has_stats = true;
             ++i;
@@ -600,9 +800,29 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
         return {ParseStatus::Error, std::nullopt};
     }
 
+    if (has_seccomp_file && has_no_seccomp) {
+        std::cerr << "catbox: флаги --seccomp и --no-seccomp нельзя использовать одновременно\n";
+        return {ParseStatus::Error, std::nullopt};
+    }
+
     if (has_stats && has_stats_json) {
         std::cerr << "catbox: флаги --stats и --stats-json нельзя использовать одновременно\n";
         return {ParseStatus::Error, std::nullopt};
+    }
+
+    std::optional<OciSeccomp> cli_seccomp;
+    if (has_seccomp_file) {
+        try {
+            cli_seccomp = load_seccomp_profile_file(std::filesystem::path(seccomp_file_path));
+        } catch (const std::exception& e) {
+            const std::string_view msg = e.what();
+            if (starts_with(msg, "catbox:")) {
+                std::cerr << msg << "\n";
+            } else {
+                std::cerr << "catbox: " << msg << "\n";
+            }
+            return {ParseStatus::Error, std::nullopt};
+        }
     }
 
     const StatsOutputMode selected_stats_mode = has_stats
@@ -622,6 +842,9 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                 bundle_config.uid = cli_user->uid;
                 bundle_config.gid = cli_user->gid;
             }
+            if (cli_net.has_value()) {
+                bundle_config.network_mode = *cli_net;
+            }
             if (cli_memory.has_value()) {
                 bundle_config.memory_limit_bytes = cli_memory;
             }
@@ -631,6 +854,15 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
             if (cli_pids.has_value()) {
                 bundle_config.pids_limit = cli_pids;
             }
+            if (cli_shm_size.has_value()) {
+                bundle_config.mount_dev_shm = true;
+                bundle_config.shm_size_bytes = *cli_shm_size;
+            }
+            for (const OciRlimit& rl : cli_rlimits) {
+                upsert_rlimit(bundle_config.rlimits, rl);
+            }
+            append_unique_paths(bundle_config.masked_paths, cli_mask_paths);
+            append_unique_paths(bundle_config.readonly_paths, cli_readonly_paths);
             if (!cli_command.empty()) {
                 bundle_config.command = std::move(cli_command);
             }
@@ -643,6 +875,11 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
                 bundle_config.no_new_privileges = true;
             } else if (has_allow_new_privs) {
                 bundle_config.no_new_privileges = false;
+            }
+            if (has_no_seccomp) {
+                bundle_config.seccomp = std::nullopt;
+            } else if (cli_seccomp.has_value()) {
+                bundle_config.seccomp = std::move(cli_seccomp);
             }
             bundle_config.verbose = config.verbose;
             bundle_config.new_session = config.new_session;
@@ -669,15 +906,30 @@ ParseResult parse_run_args(const std::vector<std::string_view>& args) {
         return {ParseStatus::Error, std::nullopt};
     }
 
+    config.network_mode = cli_net.value_or(NetworkMode::Host);
     config.memory_limit_bytes = cli_memory;
     config.cpu_limit = cli_cpu;
     config.pids_limit = cli_pids;
+    config.mount_dev_shm = true;
+    config.shm_size_bytes = cli_shm_size.value_or(64ULL * 1024ULL * 1024ULL);
+    config.rlimits = std::move(cli_rlimits);
+    config.masked_paths = default_masked_paths();
+    append_unique_paths(config.masked_paths, cli_mask_paths);
+    config.readonly_paths = default_readonly_paths();
+    append_unique_paths(config.readonly_paths, cli_readonly_paths);
     if (cli_user.has_value()) {
         config.uid = cli_user->uid;
         config.gid = cli_user->gid;
     }
     config.capabilities = resolve_capability_sets(std::nullopt, cap_drop_list, cap_add_list);
     config.no_new_privileges = !has_allow_new_privs;
+    if (has_no_seccomp) {
+        config.seccomp = std::nullopt;
+    } else if (cli_seccomp.has_value()) {
+        config.seccomp = std::move(cli_seccomp);
+    } else {
+        config.seccomp = default_seccomp_profile();
+    }
     config.stats_mode = selected_stats_mode;
     config.command = std::move(cli_command);
 

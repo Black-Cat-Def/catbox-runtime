@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -1038,6 +1039,52 @@ void test_spawn_validation() {
             threw = true;
         }
         CATBOX_EXPECT(threw);
+    }
+
+    {
+        const std::filesystem::path fake_dir =
+            std::filesystem::temp_directory_path() /
+            ("catbox_test_spawn_val_" + std::to_string(static_cast<long>(::getpid())));
+        std::error_code ec;
+        std::filesystem::remove_all(fake_dir, ec);
+        std::filesystem::create_directories(fake_dir);
+        TempDirGuard dir_guard(fake_dir);
+
+        auto expect_spawn_throws = [](const catbox::ContainerConfig& cfg) {
+            try {
+                (void)catbox::spawn_container_process(cfg);
+                return false;
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+        };
+
+        catbox::ContainerConfig empty_cmd;
+        empty_cmd.rootfs_path = fake_dir.string();
+        CATBOX_EXPECT(expect_spawn_throws(empty_cmd));
+
+        catbox::ContainerConfig empty_argv0 = empty_cmd;
+        empty_argv0.command = {""};
+        CATBOX_EXPECT(expect_spawn_throws(empty_argv0));
+
+        catbox::ContainerConfig nul_cmd = empty_cmd;
+        nul_cmd.command = {std::string("/bin/sh\0x", 9)};
+        CATBOX_EXPECT(expect_spawn_throws(nul_cmd));
+
+        catbox::ContainerConfig bad_host = empty_cmd;
+        bad_host.command = {"/bin/true"};
+        bad_host.hostname = "-bad-host";
+        CATBOX_EXPECT(expect_spawn_throws(bad_host));
+
+        catbox::ContainerConfig bad_cwd = empty_cmd;
+        bad_cwd.command = {"/bin/true"};
+        bad_cwd.working_dir = "relative/dir";
+        CATBOX_EXPECT(expect_spawn_throws(bad_cwd));
+
+        catbox::ContainerConfig trav_cwd = empty_cmd;
+        trav_cwd.command = {"/bin/true"};
+        trav_cwd.working_dir = "/tmp/../etc";
+        CATBOX_EXPECT(expect_spawn_throws(trav_cwd));
     }
 }
 
@@ -2856,7 +2903,340 @@ void test_cli_stats_flags() {
     }
 }
 
-void test_seccomp_engine() {
+void test_network_mode_and_cli_flags() {
+    CATBOX_EXPECT(catbox::parse_network_mode("none") == catbox::NetworkMode::None);
+    CATBOX_EXPECT(catbox::parse_network_mode("NONE") == catbox::NetworkMode::None);
+    CATBOX_EXPECT(catbox::parse_network_mode("host") == catbox::NetworkMode::Host);
+    CATBOX_EXPECT(catbox::parse_network_mode("Host") == catbox::NetworkMode::Host);
+    CATBOX_EXPECT(!catbox::parse_network_mode("").has_value());
+    CATBOX_EXPECT(!catbox::parse_network_mode("bridge").has_value());
+
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--rootfs", "/tmp/r", "/bin/sh"};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->network_mode == catbox::NetworkMode::Host);
+    }
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--net", "none", "--rootfs", "/tmp/r", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->network_mode == catbox::NetworkMode::None);
+    }
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--net=host", "--rootfs", "/tmp/r", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->network_mode == catbox::NetworkMode::Host);
+    }
+
+    const std::vector<std::vector<std::string_view>> invalid_net{
+        {"catbox", "run", "--net", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--net=", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--net", "bridge", "--rootfs", "/tmp/r", "/bin/sh"},
+    };
+    for (const auto& args : invalid_net) {
+        CerrCapture capture;
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Error);
+        CATBOX_EXPECT(!capture.str().empty());
+    }
+
+    const std::filesystem::path bundle_dir =
+        std::filesystem::temp_directory_path() /
+        ("catbox_net_bundle_" + std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    std::filesystem::remove_all(bundle_dir, ec);
+    std::filesystem::create_directories(bundle_dir);
+    TempDirGuard dir_guard(bundle_dir);
+    const std::string bundle_str = bundle_dir.string();
+
+    catbox::save_oci_spec_file(bundle_dir / "config.json", catbox::default_oci_spec(), true);
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--bundle", bundle_str};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->network_mode == catbox::NetworkMode::None);
+    }
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--bundle", bundle_str, "--net", "host"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->network_mode == catbox::NetworkMode::Host);
+    }
+
+    catbox::OciSpec host_spec = catbox::default_oci_spec();
+    host_spec.linux_config.namespaces = {{"pid", ""}, {"mount", ""}, {"uts", ""}, {"ipc", ""}};
+    catbox::save_oci_spec_file(bundle_dir / "config.json", host_spec, true);
+    {
+        const std::vector<std::string_view> args{"catbox", "run", "--bundle", bundle_str};
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->network_mode == catbox::NetworkMode::Host);
+    }
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--bundle", bundle_str, "--net=none"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->network_mode == catbox::NetworkMode::None);
+    }
+}
+
+void test_rlimits_parsing_and_syscall() {
+    {
+        const auto rl = catbox::parse_rlimit_spec("nofile=1024");
+        CATBOX_EXPECT(rl.has_value());
+        if (rl.has_value()) {
+            CATBOX_EXPECT(rl->type == "RLIMIT_NOFILE");
+            CATBOX_EXPECT(rl->soft == std::uint64_t{1024});
+            CATBOX_EXPECT(rl->hard == std::uint64_t{1024});
+        }
+    }
+    {
+        const auto rl = catbox::parse_rlimit_spec("RLIMIT_NOFILE=512:2048");
+        CATBOX_EXPECT(rl.has_value());
+        if (rl.has_value()) {
+            CATBOX_EXPECT(rl->type == "RLIMIT_NOFILE");
+            CATBOX_EXPECT(rl->soft == std::uint64_t{512});
+            CATBOX_EXPECT(rl->hard == std::uint64_t{2048});
+        }
+    }
+    {
+        const auto rl = catbox::parse_rlimit_spec("core=0");
+        CATBOX_EXPECT(rl.has_value());
+        if (rl.has_value()) {
+            CATBOX_EXPECT(rl->type == "RLIMIT_CORE");
+            CATBOX_EXPECT(rl->soft == std::uint64_t{0});
+            CATBOX_EXPECT(rl->hard == std::uint64_t{0});
+        }
+    }
+    {
+        const auto rl = catbox::parse_rlimit_spec("memlock=unlimited");
+        CATBOX_EXPECT(rl.has_value());
+        if (rl.has_value()) {
+            CATBOX_EXPECT(rl->type == "RLIMIT_MEMLOCK");
+            CATBOX_EXPECT(rl->soft == static_cast<std::uint64_t>(RLIM_INFINITY));
+            CATBOX_EXPECT(rl->hard == static_cast<std::uint64_t>(RLIM_INFINITY));
+        }
+    }
+
+    CATBOX_EXPECT(!catbox::parse_rlimit_spec("").has_value());
+    CATBOX_EXPECT(!catbox::parse_rlimit_spec("nofile").has_value());
+    CATBOX_EXPECT(!catbox::parse_rlimit_spec("nofile=").has_value());
+    CATBOX_EXPECT(!catbox::parse_rlimit_spec("=1024").has_value());
+    CATBOX_EXPECT(!catbox::parse_rlimit_spec("unknown=10").has_value());
+    CATBOX_EXPECT(!catbox::parse_rlimit_spec("nofile=2048:1024").has_value());
+    CATBOX_EXPECT(!catbox::parse_rlimit_spec("nofile=1:2:3").has_value());
+    CATBOX_EXPECT(!catbox::parse_rlimit_spec("nofile=abc").has_value());
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--rlimit", "nofile=64:128", "--rlimit=core=0",
+            "--rlimit", "nofile=32:64", "--rootfs", "/tmp/r", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->rlimits.size() == 2U);
+        if (res.config.has_value() && res.config->rlimits.size() == 2U) {
+            CATBOX_EXPECT(res.config->rlimits[0].type == "RLIMIT_NOFILE");
+            CATBOX_EXPECT(res.config->rlimits[0].soft == std::uint64_t{32});
+            CATBOX_EXPECT(res.config->rlimits[0].hard == std::uint64_t{64});
+            CATBOX_EXPECT(res.config->rlimits[1].type == "RLIMIT_CORE");
+            CATBOX_EXPECT(res.config->rlimits[1].hard == std::uint64_t{0});
+        }
+    }
+
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"rlimits":[{"type":"RLIMIT_NOFILE","soft":2048,"hard":1024}]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"rlimits":[{"type":"nofile","soft":10,"hard":10}]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"rlimits":[{"type":"RLIMIT_NOFILE","soft":10,"hard":10},{"type":"RLIMIT_NOFILE","soft":20,"hard":20}]}})"
+    ));
+
+    const pid_t pid = ::fork();
+    CATBOX_EXPECT(pid >= 0);
+    if (pid == 0) {
+        bool ok = false;
+        try {
+            const std::vector<catbox::OciRlimit> limits{
+                {"RLIMIT_CORE", 0U, 0U},
+                {"RLIMIT_NOFILE", 64U, 32U}
+            };
+            catbox::apply_rlimits(limits, false);
+            struct rlimit core_rl{};
+            struct rlimit nofile_rl{};
+            if (::getrlimit(RLIMIT_CORE, &core_rl) == 0 &&
+                ::getrlimit(RLIMIT_NOFILE, &nofile_rl) == 0 &&
+                core_rl.rlim_cur == 0 && core_rl.rlim_max == 0 &&
+                nofile_rl.rlim_cur == 32 && nofile_rl.rlim_max == 64) {
+                ok = true;
+            }
+        } catch (...) {
+            ok = false;
+        }
+        ::_exit(ok ? 0 : 1);
+    }
+    if (pid > 0) {
+        int status = 0;
+        pid_t waited = -1;
+        do {
+            waited = ::waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        CATBOX_EXPECT(waited == pid);
+        CATBOX_EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+}
+
+void test_shm_and_masked_readonly_paths() {
+    CATBOX_EXPECT(catbox::is_valid_container_abs_path("/proc/kcore"));
+    CATBOX_EXPECT(catbox::is_valid_container_abs_path("/sys/firmware"));
+    CATBOX_EXPECT(catbox::is_valid_container_abs_path("/a/.hidden/file"));
+    CATBOX_EXPECT(!catbox::is_valid_container_abs_path(""));
+    CATBOX_EXPECT(!catbox::is_valid_container_abs_path("proc/kcore"));
+    CATBOX_EXPECT(!catbox::is_valid_container_abs_path("/proc/../etc/passwd"));
+    CATBOX_EXPECT(!catbox::is_valid_container_abs_path("/proc/.."));
+    CATBOX_EXPECT(!catbox::is_valid_container_abs_path(std::string_view("/proc\0/kcore", 12)));
+
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/") == std::optional<std::string>("/"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("//") == std::optional<std::string>("/"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/.") == std::optional<std::string>("/"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/./") == std::optional<std::string>("/"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/proc/kcore/") == std::optional<std::string>("/proc/kcore"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/proc/./kcore//") == std::optional<std::string>("/proc/kcore"));
+    CATBOX_EXPECT(catbox::normalize_container_abs_path("/a/.hidden/file") == std::optional<std::string>("/a/.hidden/file"));
+    CATBOX_EXPECT(!catbox::normalize_container_abs_path("/proc/../etc").has_value());
+    CATBOX_EXPECT(!catbox::normalize_container_abs_path("proc/kcore").has_value());
+    CATBOX_EXPECT(!catbox::normalize_container_abs_path("").has_value());
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--shm-size", "16M",
+            "--mask-path", "/etc/secret/", "--mask-path", "/proc/kcore/",
+            "--readonly-path=/var/lock/", "--readonly-path=/proc/sys/",
+            "--rootfs", "/tmp/r", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value());
+        if (res.config.has_value()) {
+            CATBOX_EXPECT(res.config->mount_dev_shm);
+            CATBOX_EXPECT(res.config->shm_size_bytes == std::uint64_t{16} * 1024U * 1024U);
+            CATBOX_EXPECT(res.config->masked_paths.size() == 12U);
+            CATBOX_EXPECT(res.config->masked_paths.back() == "/etc/secret");
+            CATBOX_EXPECT(res.config->readonly_paths.size() == 6U);
+            CATBOX_EXPECT(res.config->readonly_paths.back() == "/var/lock");
+        }
+    }
+
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"catbox", "run", "--shm-size", "0", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--shm-size", "100", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--mask-path", "relative", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--mask-path", "/a/../b", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--mask-path", "/", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--mask-path", "//", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--mask-path", "/.", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--mask-path", "/./", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--readonly-path", "relative", "--rootfs", "/tmp/r", "/bin/sh"},
+        {"catbox", "run", "--readonly-path", "/a/../b", "--rootfs", "/tmp/r", "/bin/sh"},
+    };
+    for (const auto& args : invalid_cases) {
+        CerrCapture capture;
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Error);
+        CATBOX_EXPECT(!capture.str().empty());
+    }
+
+    const std::string shm_spec_json = R"({
+        "ociVersion": "1.0.2",
+        "root": { "path": "rootfs" },
+        "process": { "args": ["/bin/true"] },
+        "mounts": [
+            { "destination": "/proc", "type": "proc", "source": "proc" },
+            { "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "size=8M"] }
+        ],
+        "linux": {
+            "maskedPaths": ["/proc/kcore", "/proc/kcore/", "/proc/./kcore"],
+            "readonlyPaths": ["/proc/sys", "/proc/sys/"]
+        }
+    })";
+    const catbox::OciSpec shm_spec = catbox::parse_oci_spec(shm_spec_json);
+    const catbox::ContainerConfig shm_cfg =
+        catbox::container_config_from_oci_spec(shm_spec, std::filesystem::temp_directory_path());
+    CATBOX_EXPECT(shm_cfg.mount_dev_shm);
+    CATBOX_EXPECT(shm_cfg.shm_size_bytes == std::uint64_t{8} * 1024U * 1024U);
+    CATBOX_EXPECT(shm_cfg.masked_paths == std::vector<std::string>{"/proc/kcore"});
+    CATBOX_EXPECT(shm_cfg.readonly_paths == std::vector<std::string>{"/proc/sys"});
+
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"mounts":[{"destination":"/dev/shm","type":"tmpfs","source":"shm","options":["size=bad"]}]})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"mounts":[{"destination":"/dev/shm/","type":"tmpfs","source":"shm","options":["size=bad"]}]})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"mounts":[{"destination":"/proc/../etc","type":"proc","source":"proc"}]})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"],"cwd":"/tmp/../etc"}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/proc/../etc"]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/"]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["//"]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/."]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/./"]}})"
+    ));
+    CATBOX_EXPECT(expect_parse_oci_throws(
+        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"readonlyPaths":["proc/sys"]}})"
+    ));
+
+    {
+        const std::filesystem::path fake_root =
+            std::filesystem::temp_directory_path() /
+            ("catbox_mask_root_check_" + std::to_string(static_cast<long>(::getpid())));
+        std::error_code ec;
+        std::filesystem::remove_all(fake_root, ec);
+        std::filesystem::create_directories(fake_root);
+        TempDirGuard dir_guard(fake_root);
+        for (const char* bad_mask : {"/", "//", "/.", "/./"}) {
+            catbox::ContainerConfig cfg;
+            cfg.rootfs_path = fake_root.string();
+            cfg.command = {"/bin/true"};
+            cfg.masked_paths = {bad_mask};
+            bool threw = false;
+            try {
+                (void)catbox::spawn_container_process(cfg);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            CATBOX_EXPECT(threw);
+        }
+    }
+}
+
+void test_seccomp_validation_and_bpf() {
     const catbox::OciSeccomp def = catbox::default_seccomp_profile();
     catbox::validate_seccomp_profile(def);
     const std::vector<catbox::SeccompFilterInstruction> def_prog = catbox::compile_seccomp_bpf(def);
@@ -3065,6 +3445,42 @@ void test_seccomp_engine() {
         CATBOX_EXPECT(threw_arch);
     }
 
+    const std::filesystem::path sec_file =
+        std::filesystem::temp_directory_path() /
+        ("catbox_seccomp_test_" + std::to_string(static_cast<long>(::getpid())) + ".json");
+    {
+        std::ofstream out(sec_file);
+        out << R"({"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["getpriority"],"action":"SCMP_ACT_ERRNO","errnoRet":13}]})" << "\n";
+    }
+    TempFileGuard sec_guard(sec_file);
+    const std::string sec_path_str = sec_file.string();
+
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--seccomp", sec_path_str, "--rootfs", "/tmp/r", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && res.config->seccomp.has_value());
+    }
+    {
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--no-seccomp", "--rootfs", "/tmp/r", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Ok);
+        CATBOX_EXPECT(res.config.has_value() && !res.config->seccomp.has_value());
+    }
+    {
+        CerrCapture capture;
+        const std::vector<std::string_view> args{
+            "catbox", "run", "--seccomp", sec_path_str, "--no-seccomp", "--rootfs", "/tmp/r", "/bin/sh"
+        };
+        const catbox::ParseResult res = catbox::parse_run_args(args);
+        CATBOX_EXPECT(res.status == catbox::ParseStatus::Error);
+        CATBOX_EXPECT(!capture.str().empty());
+    }
+
     {
         const std::filesystem::path huge_sec =
             std::filesystem::temp_directory_path() /
@@ -3118,96 +3534,6 @@ void test_seccomp_engine() {
     }
 }
 
-void test_oci_stage5_paths_and_rlimits() {
-    CATBOX_EXPECT(catbox::is_valid_container_abs_path("/proc/kcore"));
-    CATBOX_EXPECT(catbox::is_valid_container_abs_path("/sys/firmware"));
-    CATBOX_EXPECT(catbox::is_valid_container_abs_path("/a/.hidden/file"));
-    CATBOX_EXPECT(!catbox::is_valid_container_abs_path(""));
-    CATBOX_EXPECT(!catbox::is_valid_container_abs_path("proc/kcore"));
-    CATBOX_EXPECT(!catbox::is_valid_container_abs_path("/proc/../etc/passwd"));
-    CATBOX_EXPECT(!catbox::is_valid_container_abs_path("/proc/.."));
-    CATBOX_EXPECT(!catbox::is_valid_container_abs_path(std::string_view("/proc\0/kcore", 12)));
-
-    CATBOX_EXPECT(catbox::normalize_container_abs_path("/") == std::optional<std::string>("/"));
-    CATBOX_EXPECT(catbox::normalize_container_abs_path("//") == std::optional<std::string>("/"));
-    CATBOX_EXPECT(catbox::normalize_container_abs_path("/.") == std::optional<std::string>("/"));
-    CATBOX_EXPECT(catbox::normalize_container_abs_path("/./") == std::optional<std::string>("/"));
-    CATBOX_EXPECT(catbox::normalize_container_abs_path("/proc/kcore/") == std::optional<std::string>("/proc/kcore"));
-    CATBOX_EXPECT(catbox::normalize_container_abs_path("/proc/./kcore//") == std::optional<std::string>("/proc/kcore"));
-    CATBOX_EXPECT(catbox::normalize_container_abs_path("/a/.hidden/file") == std::optional<std::string>("/a/.hidden/file"));
-    CATBOX_EXPECT(!catbox::normalize_container_abs_path("/proc/../etc").has_value());
-    CATBOX_EXPECT(!catbox::normalize_container_abs_path("proc/kcore").has_value());
-    CATBOX_EXPECT(!catbox::normalize_container_abs_path("").has_value());
-
-    CATBOX_EXPECT(catbox::normalize_rlimit_type("nofile") == std::optional<std::string>("RLIMIT_NOFILE"));
-    CATBOX_EXPECT(catbox::normalize_rlimit_type("RLIMIT_CORE") == std::optional<std::string>("RLIMIT_CORE"));
-    CATBOX_EXPECT(!catbox::normalize_rlimit_type("unknown").has_value());
-    CATBOX_EXPECT(catbox::parse_rlimit_type("RLIMIT_NOFILE").has_value());
-    CATBOX_EXPECT(!catbox::parse_rlimit_type("nofile").has_value());
-
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"rlimits":[{"type":"RLIMIT_NOFILE","soft":2048,"hard":1024}]}})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"rlimits":[{"type":"nofile","soft":10,"hard":10}]}})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/sh"],"rlimits":[{"type":"RLIMIT_NOFILE","soft":10,"hard":10},{"type":"RLIMIT_NOFILE","soft":20,"hard":20}]}})"
-    ));
-
-    const std::string shm_spec_json = R"({
-        "ociVersion": "1.0.2",
-        "root": { "path": "rootfs" },
-        "process": { "args": ["/bin/true"] },
-        "mounts": [
-            { "destination": "/proc", "type": "proc", "source": "proc" },
-            { "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "size=8M"] }
-        ],
-        "linux": {
-            "maskedPaths": ["/proc/kcore", "/proc/kcore/", "/proc/./kcore"],
-            "readonlyPaths": ["/proc/sys", "/proc/sys/"]
-        }
-    })";
-    const catbox::OciSpec shm_spec = catbox::parse_oci_spec(shm_spec_json);
-    const catbox::ContainerConfig shm_cfg =
-        catbox::container_config_from_oci_spec(shm_spec, std::filesystem::temp_directory_path());
-    CATBOX_EXPECT(shm_cfg.mount_dev_shm);
-    CATBOX_EXPECT(shm_cfg.shm_size_bytes == std::uint64_t{8} * 1024U * 1024U);
-    CATBOX_EXPECT(shm_cfg.masked_paths == std::vector<std::string>{"/proc/kcore"});
-    CATBOX_EXPECT(shm_cfg.readonly_paths == std::vector<std::string>{"/proc/sys"});
-
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"mounts":[{"destination":"/dev/shm","type":"tmpfs","source":"shm","options":["size=bad"]}]})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"mounts":[{"destination":"/dev/shm/","type":"tmpfs","source":"shm","options":["size=bad"]}]})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"mounts":[{"destination":"/proc/../etc","type":"proc","source":"proc"}]})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"],"cwd":"/tmp/../etc"}})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/proc/../etc"]}})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/"]}})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["//"]}})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/."]}})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"maskedPaths":["/./"]}})"
-    ));
-    CATBOX_EXPECT(expect_parse_oci_throws(
-        R"({"ociVersion":"1.0.2","root":{"path":"rootfs"},"process":{"args":["/bin/true"]},"linux":{"readonlyPaths":["proc/sys"]}})"
-    ));
-}
-
 }
 
 int main() {
@@ -3247,8 +3573,10 @@ int main() {
     test_capabilities_parsing_and_resolution();
     test_cli_capabilities_flags();
     test_cli_no_new_privileges_flags();
-    test_oci_stage5_paths_and_rlimits();
-    test_seccomp_engine();
+    test_network_mode_and_cli_flags();
+    test_rlimits_parsing_and_syscall();
+    test_shm_and_masked_readonly_paths();
+    test_seccomp_validation_and_bpf();
 
     std::cout << "catbox_tests: пройдено " << g_passed << ", провалено " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

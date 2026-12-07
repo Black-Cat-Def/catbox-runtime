@@ -5,8 +5,12 @@
 #include "isolation.hpp"
 #include "capabilities.hpp"
 #include "cgroup.hpp"
+#include "cli.hpp"
+#include "oci.hpp"
+#include "seccomp.hpp"
 #include "sync.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -20,13 +24,18 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <net/if.h>
 #include <optional>
 #include <sched.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -54,6 +63,14 @@
 
 #ifndef MS_STRICTATIME
 #define MS_STRICTATIME (1UL << 24)
+#endif
+
+#ifndef AT_RECURSIVE
+#define AT_RECURSIVE 0x8000
+#endif
+
+#ifndef MOUNT_ATTR_RDONLY
+#define MOUNT_ATTR_RDONLY 0x00000001ULL
 #endif
 
 namespace catbox {
@@ -93,6 +110,24 @@ private:
 
 volatile sig_atomic_t g_child_pid = -1;
 volatile sig_atomic_t g_term_signals = 0;
+std::atomic<bool> g_spawn_active{false};
+
+class ScopedSpawnLock {
+public:
+    ScopedSpawnLock() {
+        if (g_spawn_active.exchange(true, std::memory_order_acq_rel)) {
+            throw std::runtime_error(
+                "повторный или параллельный вызов spawn_container_process() в одном процессе не поддерживается"
+            );
+        }
+    }
+    ~ScopedSpawnLock() {
+        g_spawn_active.store(false, std::memory_order_release);
+    }
+
+    ScopedSpawnLock(const ScopedSpawnLock&) = delete;
+    ScopedSpawnLock& operator=(const ScopedSpawnLock&) = delete;
+};
 
 extern "C" {
 static void forward_signal_handler(int sig) {
@@ -113,9 +148,34 @@ static void forward_signal_handler(int sig) {
 }
 }
 
+class ScopedFd {
+public:
+    explicit ScopedFd(int fd) noexcept : fd_(fd) {}
+    ~ScopedFd() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+
+    int get() const noexcept {
+        return fd_;
+    }
+
+private:
+    int fd_ = -1;
+};
+
 struct ChildContext {
     const ContainerConfig& config;
+    SyncPipe& ready_pipe;
     SyncPipe& sync_pipe;
+    sigset_t initial_sigmask{};
+    const std::vector<SeccompFilterInstruction>* compiled_seccomp = nullptr;
+    std::string_view seccomp_default_action;
 };
 
 std::size_t get_page_size() noexcept {
@@ -236,6 +296,46 @@ private:
     bool active_ = false;
 };
 
+class ScopedSignalMask {
+public:
+    ScopedSignalMask() {
+        sigset_t block_set;
+        ::sigemptyset(&block_set);
+        ::sigaddset(&block_set, SIGTERM);
+        ::sigaddset(&block_set, SIGHUP);
+        ::sigaddset(&block_set, SIGINT);
+        ::sigaddset(&block_set, SIGQUIT);
+        if (::sigprocmask(SIG_BLOCK, &block_set, &old_mask_) < 0) {
+            throw std::runtime_error(
+                "sigprocmask(SIG_BLOCK): " + std::string(std::strerror(errno))
+            );
+        }
+        active_ = true;
+    }
+
+    ~ScopedSignalMask() {
+        restore();
+    }
+
+    const sigset_t& old_mask() const noexcept {
+        return old_mask_;
+    }
+
+    void restore() noexcept {
+        if (active_) {
+            ::sigprocmask(SIG_SETMASK, &old_mask_, nullptr);
+            active_ = false;
+        }
+    }
+
+    ScopedSignalMask(const ScopedSignalMask&) = delete;
+    ScopedSignalMask& operator=(const ScopedSignalMask&) = delete;
+
+private:
+    sigset_t old_mask_{};
+    bool active_ = false;
+};
+
 class ScopedParentSignals {
 public:
     ScopedParentSignals(pid_t child_pid, bool new_session) {
@@ -308,7 +408,44 @@ void setup_uts_namespace(const std::string& hostname) {
     }
 }
 
-void ensure_safe_mountpoint_dir(const char* dir_path) {
+void setup_loopback_interface(bool verbose) {
+    int raw_fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (raw_fd < 0 && errno == EAFNOSUPPORT) {
+        raw_fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    }
+    if (raw_fd < 0) {
+        throw std::runtime_error(
+            "socket(AF_INET, SOCK_DGRAM) для настройки lo: " + std::string(std::strerror(errno))
+        );
+    }
+    ScopedFd sock_fd(raw_fd);
+
+    struct ifreq ifr{};
+    std::memcpy(ifr.ifr_name, "lo", 3U);
+
+    if (::ioctl(sock_fd.get(), SIOCGIFFLAGS, &ifr) < 0) {
+        throw std::runtime_error(
+            "ioctl(SIOCGIFFLAGS, \"lo\"): " + std::string(std::strerror(errno))
+        );
+    }
+
+    const unsigned int updated_flags =
+        static_cast<unsigned int>(static_cast<unsigned short>(ifr.ifr_flags)) |
+        static_cast<unsigned int>(IFF_UP);
+    ifr.ifr_flags = static_cast<short>(updated_flags);
+
+    if (::ioctl(sock_fd.get(), SIOCSIFFLAGS, &ifr) < 0) {
+        throw std::runtime_error(
+            "ioctl(SIOCSIFFLAGS, \"lo\", IFF_UP): " + std::string(std::strerror(errno))
+        );
+    }
+
+    if (verbose) {
+        std::cerr << "catbox [info]: активирован интерфейс обратной петли lo в изолированном CLONE_NEWNET\n";
+    }
+}
+
+void ensure_safe_mountpoint_dir(const char* dir_path, mode_t create_mode = 0755U) {
     struct stat st{};
     if (::lstat(dir_path, &st) == 0) {
         if (S_ISLNK(st.st_mode)) {
@@ -330,14 +467,110 @@ void ensure_safe_mountpoint_dir(const char* dir_path) {
         );
     }
 
-    if (::mkdir(dir_path, 0755U) < 0 && errno != EEXIST) {
+    if (::mkdir(dir_path, create_mode) < 0 && errno != EEXIST) {
         throw std::runtime_error(
             std::string("mkdir(\"") + dir_path + "\"): " + std::strerror(errno)
         );
     }
 }
 
-void setup_dev_filesystem(bool verbose) {
+unsigned long statvfs_preserved_mount_flags(const char* path) noexcept {
+    unsigned long preserved_flags = 0;
+    struct statvfs vfs_stat{};
+    if (::statvfs(path, &vfs_stat) == 0) {
+        if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NOSUID)) != 0) {
+            preserved_flags |= static_cast<unsigned long>(MS_NOSUID);
+        }
+#ifdef ST_NODEV
+        if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NODEV)) != 0) {
+            preserved_flags |= static_cast<unsigned long>(MS_NODEV);
+        }
+#endif
+#ifdef ST_NOEXEC
+        if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NOEXEC)) != 0) {
+            preserved_flags |= static_cast<unsigned long>(MS_NOEXEC);
+        }
+#endif
+#ifdef ST_NOATIME
+        if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NOATIME)) != 0) {
+            preserved_flags |= static_cast<unsigned long>(MS_NOATIME);
+        }
+#endif
+#ifdef ST_NODIRATIME
+        if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NODIRATIME)) != 0) {
+            preserved_flags |= static_cast<unsigned long>(MS_NODIRATIME);
+        }
+#endif
+#ifdef ST_RELATIME
+        if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_RELATIME)) != 0) {
+            preserved_flags |= static_cast<unsigned long>(MS_RELATIME);
+        }
+#endif
+    }
+    return preserved_flags;
+}
+
+bool check_safe_container_path(const std::string& path, struct stat& st_out) {
+    if (!is_valid_container_abs_path(path)) {
+        throw std::runtime_error("недопустимый путь внутри контейнера: '" + path + "'");
+    }
+
+    std::size_t pos = 0U;
+    std::string prefix;
+    prefix.reserve(path.size());
+    struct stat cur_st{};
+    bool checked_any = false;
+
+    while (pos < path.size()) {
+        while (pos < path.size() && path[pos] == '/') {
+            ++pos;
+        }
+        if (pos >= path.size()) {
+            break;
+        }
+        const std::size_t start = pos;
+        while (pos < path.size() && path[pos] != '/') {
+            ++pos;
+        }
+        prefix.push_back('/');
+        prefix.append(path, start, pos - start);
+
+        if (::lstat(prefix.c_str(), &cur_st) < 0) {
+            if (errno == ENOENT || errno == ENOTDIR) {
+                return false;
+            }
+            throw std::runtime_error(
+                "lstat(\"" + prefix + "\"): " + std::string(std::strerror(errno))
+            );
+        }
+        if (S_ISLNK(cur_st.st_mode)) {
+            throw std::runtime_error(
+                "путь '" + path + "' содержит символическую ссылку '" + prefix + "'"
+            );
+        }
+
+        std::size_t rest = pos;
+        while (rest < path.size() && path[rest] == '/') {
+            ++rest;
+        }
+        if (rest < path.size() && !S_ISDIR(cur_st.st_mode)) {
+            return false;
+        }
+        checked_any = true;
+    }
+
+    if (!checked_any) {
+        if (::lstat("/", &cur_st) < 0) {
+            throw std::runtime_error(
+                "lstat(\"/\"): " + std::string(std::strerror(errno))
+            );
+        }
+    }
+    st_out = cur_st;
+    return true;
+}
+
+void setup_dev_filesystem(bool mount_dev_shm, std::uint64_t shm_size_bytes, bool verbose) {
     ensure_safe_mountpoint_dir("/dev");
 
     const unsigned long dev_flags =
@@ -392,24 +625,192 @@ void setup_dev_filesystem(bool verbose) {
     if (verbose) {
         std::cerr << "catbox [info]: смонтирован изолированный /dev (tmpfs) с узлами null, zero, full, random, urandom, tty\n";
     }
+
+    if (mount_dev_shm) {
+        {
+            ScopedUmask zero_umask(0);
+            ensure_safe_mountpoint_dir("/dev/shm", 01777U);
+        }
+        const unsigned long shm_flags =
+            static_cast<unsigned long>(MS_NOSUID) |
+            static_cast<unsigned long>(MS_NODEV) |
+            static_cast<unsigned long>(MS_NOEXEC);
+        const std::string shm_opts = "mode=1777,size=" + std::to_string(shm_size_bytes);
+        if (::mount("shm", "/dev/shm", "tmpfs", shm_flags, shm_opts.c_str()) < 0) {
+            throw std::runtime_error(
+                "mount(\"shm\", \"/dev/shm\", \"tmpfs\"): " + std::string(std::strerror(errno))
+            );
+        }
+        if (verbose) {
+            std::cerr << "catbox [info]: смонтирован изолированный /dev/shm (tmpfs, size="
+                      << shm_size_bytes << ")\n";
+        }
+    }
 }
 
-void setup_mount_namespace(const std::string& rootfs_path_str, bool readonly_rootfs, bool verbose) {
+std::vector<std::string> normalize_unique_container_paths(
+    const std::vector<std::string>& raw_paths,
+    bool forbid_root,
+    std::string_view field_name
+) {
+    std::vector<std::string> normalized_paths;
+    normalized_paths.reserve(raw_paths.size());
+    for (const std::string& raw : raw_paths) {
+        const std::optional<std::string> norm = normalize_container_abs_path(raw);
+        if (!norm.has_value() || (forbid_root && *norm == "/")) {
+            throw std::runtime_error(
+                "недопустимый путь в " + std::string(field_name) + ": '" + raw + "'"
+            );
+        }
+        bool duplicate = false;
+        for (const std::string& existing : normalized_paths) {
+            if (existing == *norm) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            normalized_paths.push_back(*norm);
+        }
+    }
+    return normalized_paths;
+}
+
+void remount_readonly_recursive(const std::string& safe_path) {
+#ifdef SYS_mount_setattr
+    struct CatboxMountAttr {
+        std::uint64_t attr_set = 0;
+        std::uint64_t attr_clr = 0;
+        std::uint64_t propagation = 0;
+        std::uint64_t userns_fd = 0;
+    };
+    CatboxMountAttr attr{};
+    attr.attr_set = MOUNT_ATTR_RDONLY;
+    const unsigned int flags =
+        static_cast<unsigned int>(AT_RECURSIVE) |
+        static_cast<unsigned int>(AT_SYMLINK_NOFOLLOW);
+    if (::syscall(SYS_mount_setattr, AT_FDCWD, safe_path.c_str(), flags, &attr, sizeof(attr)) == 0) {
+        return;
+    }
+    if (errno != ENOSYS && errno != EINVAL && errno != EPERM) {
+        throw std::runtime_error(
+            "mount_setattr(\"" + safe_path + "\", MOUNT_ATTR_RDONLY): " +
+            std::string(std::strerror(errno))
+        );
+    }
+#endif
+    const unsigned long preserved = statvfs_preserved_mount_flags(safe_path.c_str());
+    if (::mount(
+            nullptr,
+            safe_path.c_str(),
+            nullptr,
+            static_cast<unsigned long>(MS_BIND | MS_REMOUNT | MS_RDONLY) | preserved,
+            nullptr
+        ) < 0) {
+        throw std::runtime_error(
+            "mount(\"" + safe_path + "\", MS_BIND | MS_REMOUNT | MS_RDONLY): " +
+            std::string(std::strerror(errno))
+        );
+    }
+}
+
+void apply_readonly_paths(const std::vector<std::string>& paths, bool verbose) {
+    std::size_t applied_count = 0U;
+    for (const std::string& path : paths) {
+        const std::optional<std::string> normalized = normalize_container_abs_path(path);
+        if (!normalized.has_value()) {
+            throw std::runtime_error("недопустимый путь в readonlyPaths: '" + path + "'");
+        }
+        const std::string& safe_path = *normalized;
+        if (safe_path == "/") {
+            const unsigned long preserved = statvfs_preserved_mount_flags("/");
+            if (::mount(
+                    nullptr,
+                    "/",
+                    nullptr,
+                    static_cast<unsigned long>(MS_BIND | MS_REMOUNT | MS_RDONLY) | preserved,
+                    nullptr
+                ) < 0) {
+                throw std::runtime_error(
+                    "mount(\"/\", MS_BIND | MS_REMOUNT | MS_RDONLY): " +
+                    std::string(std::strerror(errno))
+                );
+            }
+            ++applied_count;
+            continue;
+        }
+        struct stat st{};
+        if (!check_safe_container_path(safe_path, st)) {
+            continue;
+        }
+        if (::mount(safe_path.c_str(), safe_path.c_str(), nullptr, MS_BIND | MS_REC, nullptr) < 0) {
+            throw std::runtime_error(
+                "mount(\"" + safe_path + "\", MS_BIND | MS_REC): " + std::string(std::strerror(errno))
+            );
+        }
+        remount_readonly_recursive(safe_path);
+        ++applied_count;
+    }
+    if (verbose && applied_count > 0U) {
+        std::cerr << "catbox [info]: применено readonlyPaths: " << applied_count << "\n";
+    }
+}
+
+void apply_masked_paths(const std::vector<std::string>& paths, bool verbose) {
+    std::size_t applied_count = 0U;
+    for (const std::string& path : paths) {
+        const std::optional<std::string> normalized = normalize_container_abs_path(path);
+        if (!normalized.has_value() || *normalized == "/") {
+            throw std::runtime_error("корневой или недопустимый путь '" + path + "' не может быть указан в maskedPaths");
+        }
+        const std::string& safe_path = *normalized;
+        struct stat st{};
+        if (!check_safe_container_path(safe_path, st)) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            const unsigned long mask_dir_flags =
+                static_cast<unsigned long>(MS_RDONLY) |
+                static_cast<unsigned long>(MS_NOSUID) |
+                static_cast<unsigned long>(MS_NODEV) |
+                static_cast<unsigned long>(MS_NOEXEC);
+            if (::mount("tmpfs", safe_path.c_str(), "tmpfs", mask_dir_flags, "mode=755,size=0") < 0) {
+                throw std::runtime_error(
+                    "mount(\"tmpfs\", \"" + safe_path + "\", MS_RDONLY): " +
+                    std::string(std::strerror(errno))
+                );
+            }
+        } else {
+            if (::mount("/dev/null", safe_path.c_str(), nullptr, MS_BIND, nullptr) < 0) {
+                throw std::runtime_error(
+                    "mount(\"/dev/null\", \"" + safe_path + "\", MS_BIND): " +
+                    std::string(std::strerror(errno))
+                );
+            }
+        }
+        ++applied_count;
+    }
+    if (verbose && applied_count > 0U) {
+        std::cerr << "catbox [info]: применено maskedPaths: " << applied_count << "\n";
+    }
+}
+
+void setup_mount_namespace(const ContainerConfig& config) {
     if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) < 0) {
         throw std::runtime_error(
             "mount(\"/\", MS_REC | MS_PRIVATE): " + std::string(std::strerror(errno))
         );
     }
 
-    if (::mount(rootfs_path_str.c_str(), rootfs_path_str.c_str(), nullptr, MS_BIND | MS_REC, nullptr) < 0) {
+    if (::mount(config.rootfs_path.c_str(), config.rootfs_path.c_str(), nullptr, MS_BIND | MS_REC, nullptr) < 0) {
         throw std::runtime_error(
-            "mount(\"" + rootfs_path_str + "\", MS_BIND | MS_REC): " + std::string(std::strerror(errno))
+            "mount(\"" + config.rootfs_path + "\", MS_BIND | MS_REC): " + std::string(std::strerror(errno))
         );
     }
 
-    if (::chdir(rootfs_path_str.c_str()) < 0) {
+    if (::chdir(config.rootfs_path.c_str()) < 0) {
         throw std::runtime_error(
-            "chdir(\"" + rootfs_path_str + "\"): " + std::string(std::strerror(errno))
+            "chdir(\"" + config.rootfs_path + "\"): " + std::string(std::strerror(errno))
         );
     }
 
@@ -440,42 +841,12 @@ void setup_mount_namespace(const std::string& rootfs_path_str, bool readonly_roo
         );
     }
 
-    setup_dev_filesystem(verbose);
+    setup_dev_filesystem(config.mount_dev_shm, config.shm_size_bytes, config.verbose);
+    apply_readonly_paths(config.readonly_paths, config.verbose);
+    apply_masked_paths(config.masked_paths, config.verbose);
 
-    if (readonly_rootfs) {
-        unsigned long preserved_flags = 0;
-        struct statvfs vfs_stat{};
-        if (::statvfs("/", &vfs_stat) == 0) {
-            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NOSUID)) != 0) {
-                preserved_flags |= static_cast<unsigned long>(MS_NOSUID);
-            }
-#ifdef ST_NODEV
-            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NODEV)) != 0) {
-                preserved_flags |= static_cast<unsigned long>(MS_NODEV);
-            }
-#endif
-#ifdef ST_NOEXEC
-            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NOEXEC)) != 0) {
-                preserved_flags |= static_cast<unsigned long>(MS_NOEXEC);
-            }
-#endif
-#ifdef ST_NOATIME
-            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NOATIME)) != 0) {
-                preserved_flags |= static_cast<unsigned long>(MS_NOATIME);
-            }
-#endif
-#ifdef ST_NODIRATIME
-            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_NODIRATIME)) != 0) {
-                preserved_flags |= static_cast<unsigned long>(MS_NODIRATIME);
-            }
-#endif
-#ifdef ST_RELATIME
-            if ((vfs_stat.f_flag & static_cast<unsigned long>(ST_RELATIME)) != 0) {
-                preserved_flags |= static_cast<unsigned long>(MS_RELATIME);
-            }
-#endif
-        }
-
+    if (config.readonly_rootfs) {
+        const unsigned long preserved_flags = statvfs_preserved_mount_flags("/");
         if (::mount(
                 nullptr,
                 "/",
@@ -623,6 +994,7 @@ void sanitize_environment(const std::vector<std::string>& custom_env, std::uint3
 int child_entrypoint(void* arg) {
     auto* ctx = static_cast<ChildContext*>(arg);
 
+    ctx->ready_pipe.close_read();
     ctx->sync_pipe.close_write();
     try {
         if (::prctl(PR_SET_PDEATHSIG, SIGKILL) < 0) {
@@ -630,6 +1002,11 @@ int child_entrypoint(void* arg) {
                 "prctl(PR_SET_PDEATHSIG, SIGKILL): " + std::string(std::strerror(errno))
             );
         }
+
+        ::sigprocmask(SIG_SETMASK, &ctx->initial_sigmask, nullptr);
+
+        ctx->ready_pipe.notify_proceed();
+        ctx->ready_pipe.close_write();
 
         ctx->sync_pipe.wait_proceed();
         ctx->sync_pipe.close_read();
@@ -643,7 +1020,10 @@ int child_entrypoint(void* arg) {
         }
 
         setup_uts_namespace(ctx->config.hostname);
-        setup_mount_namespace(ctx->config.rootfs_path, ctx->config.readonly_rootfs, ctx->config.verbose);
+        if (ctx->config.network_mode == NetworkMode::None) {
+            setup_loopback_interface(ctx->config.verbose);
+        }
+        setup_mount_namespace(ctx->config);
         if (!ctx->config.working_dir.empty() && ctx->config.working_dir != "/") {
             if (::chdir(ctx->config.working_dir.c_str()) < 0) {
                 throw std::runtime_error(
@@ -654,6 +1034,15 @@ int child_entrypoint(void* arg) {
         }
         close_extra_fds();
         sanitize_environment(ctx->config.env, ctx->config.uid);
+        apply_rlimits(ctx->config.rlimits, ctx->config.verbose);
+
+        if (!ctx->config.no_new_privileges && ctx->compiled_seccomp != nullptr) {
+            install_seccomp_bpf(
+                *ctx->compiled_seccomp,
+                ctx->seccomp_default_action,
+                ctx->config.verbose
+            );
+        }
 
         const OciCapabilities effective_caps = ctx->config.capabilities.has_value()
             ? *ctx->config.capabilities
@@ -662,6 +1051,13 @@ int child_entrypoint(void* arg) {
 
         if (ctx->config.no_new_privileges) {
             apply_no_new_privileges(ctx->config.verbose);
+            if (ctx->compiled_seccomp != nullptr) {
+                install_seccomp_bpf(
+                    *ctx->compiled_seccomp,
+                    ctx->seccomp_default_action,
+                    ctx->config.verbose
+                );
+            }
         }
 
         execute_command(ctx->config.command);
@@ -733,6 +1129,34 @@ void apply_no_new_privileges(bool verbose) {
     }
 }
 
+void apply_rlimits(const std::vector<OciRlimit>& rlimits, bool verbose) {
+    if (rlimits.empty()) {
+        return;
+    }
+    validate_rlimits(rlimits);
+
+    using RlimitResource = decltype(RLIMIT_NOFILE);
+    for (const OciRlimit& rl : rlimits) {
+        const std::optional<int> resource = parse_rlimit_type(rl.type);
+        if (!resource.has_value()) {
+            throw std::runtime_error("неизвестный тип rlimit: '" + rl.type + "'");
+        }
+        struct rlimit lim{};
+        lim.rlim_cur = static_cast<rlim_t>(rl.soft);
+        lim.rlim_max = static_cast<rlim_t>(rl.hard);
+        if (::setrlimit(static_cast<RlimitResource>(*resource), &lim) < 0) {
+            throw std::runtime_error(
+                "setrlimit(" + rl.type + ", soft=" + std::to_string(rl.soft) +
+                ", hard=" + std::to_string(rl.hard) + "): " + std::string(std::strerror(errno))
+            );
+        }
+    }
+
+    if (verbose) {
+        std::cerr << "catbox [info]: применено ограничений rlimits: " << rlimits.size() << "\n";
+    }
+}
+
 int spawn_container_process(
     const ContainerConfig& config,
     CgroupMetrics* metrics_out,
@@ -743,6 +1167,23 @@ int spawn_container_process(
     }
     if (stats_out != nullptr) {
         *stats_out = ContainerRunStats{};
+    }
+
+    ScopedSpawnLock spawn_lock;
+
+    if (config.command.empty() || config.command[0].empty()) {
+        throw std::runtime_error("не указана команда для выполнения в контейнере");
+    }
+    for (const std::string& arg : config.command) {
+        if (arg.find('\0') != std::string::npos) {
+            throw std::runtime_error("аргумент команды контейнера содержит нулевой байт");
+        }
+    }
+    if (!is_valid_hostname(config.hostname)) {
+        throw std::runtime_error("недопустимое имя хоста: '" + config.hostname + "'");
+    }
+    if (!config.working_dir.empty() && !is_valid_container_abs_path(config.working_dir)) {
+        throw std::runtime_error("недопустимый рабочий каталог: '" + config.working_dir + "'");
     }
 
     std::unique_ptr<char, CFreeDeleter> resolved_raw(::realpath(config.rootfs_path.c_str(), nullptr));
@@ -780,24 +1221,58 @@ int spawn_container_process(
     ContainerConfig resolved_config = config;
     resolved_config.rootfs_path = canonical_rootfs;
 
+    validate_rlimits(resolved_config.rlimits);
+    resolved_config.masked_paths =
+        normalize_unique_container_paths(resolved_config.masked_paths, true, "maskedPaths");
+    resolved_config.readonly_paths =
+        normalize_unique_container_paths(resolved_config.readonly_paths, false, "readonlyPaths");
+    if (resolved_config.mount_dev_shm && resolved_config.shm_size_bytes < 4096U) {
+        throw std::runtime_error("размер /dev/shm должен быть >= 4096 байт");
+    }
+
+    std::optional<std::vector<SeccompFilterInstruction>> compiled_seccomp;
+    std::string_view seccomp_default_action;
+    if (resolved_config.seccomp.has_value()) {
+        compiled_seccomp = compile_seccomp_bpf(*resolved_config.seccomp);
+        seccomp_default_action = resolved_config.seccomp->default_action;
+    }
+
+    SyncPipe ready_pipe;
     SyncPipe sync_pipe;
     MmapStack stack(DEFAULT_STACK_SIZE);
-    ChildContext ctx{resolved_config, sync_pipe};
+    std::optional<CgroupManager> cgroup;
+    ScopedSignalMask startup_mask;
+
+    ChildContext ctx{
+        resolved_config,
+        ready_pipe,
+        sync_pipe,
+        startup_mask.old_mask(),
+        compiled_seccomp.has_value() ? &(*compiled_seccomp) : nullptr,
+        seccomp_default_action
+    };
 
     const auto start_time = std::chrono::steady_clock::now();
-    const int clone_flags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | SIGCHLD;
+    int clone_flags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | SIGCHLD;
+    if (resolved_config.network_mode == NetworkMode::None) {
+        clone_flags |= CLONE_NEWNET;
+    }
     const pid_t child_pid = ::clone(child_entrypoint, stack.top(), clone_flags, &ctx);
 
     if (child_pid < 0) {
         throw std::runtime_error(
-            "clone(CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC): " +
+            std::string("clone(CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC") +
+            (resolved_config.network_mode == NetworkMode::None ? " | CLONE_NEWNET): " : "): ") +
             std::string(std::strerror(errno))
         );
     }
 
-    std::optional<CgroupManager> cgroup;
     ScopedChildProcess child(child_pid);
     ScopedParentSignals signal_guard(child_pid, resolved_config.new_session);
+    startup_mask.restore();
+
+    ready_pipe.close_write();
+    sync_pipe.close_read();
 
     if (resolved_config.verbose) {
         std::cerr << "catbox [info]: создан процесс инициализации контейнера (PID в пространстве имён хоста: "
@@ -823,7 +1298,9 @@ int spawn_container_process(
     }
     cgroup->attach_process(child_pid);
 
-    sync_pipe.close_read();
+    ready_pipe.wait_proceed();
+    ready_pipe.close_read();
+
     sync_pipe.notify_proceed();
     sync_pipe.close_write();
 
