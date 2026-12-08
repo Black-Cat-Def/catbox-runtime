@@ -1,6 +1,6 @@
 # Техническая документация и руководство пользователя `catbox`
 
-`catbox` (версия `0.1.0`) — легковесный контейнерный рантайм для Linux на C++17 без фонового демона, реализующий изоляцию процессов и файловой системы (Namespaces, `pivot_root`, изолированный `/dev`), контроль ресурсов и телеметрию `cgroups v2`, запуск из OCI bundle (`config.json`), переключение UID/GID, сброс POSIX capabilities и `PR_SET_NO_NEW_PRIVS`.
+`catbox` (версия `0.2.0`) — легковесный контейнерный рантайм для Linux на C++17 без фонового демона, реализующий изоляцию процессов, файловой системы и сети (Namespaces `PID`/`Mount`/`UTS`/`IPC`/`Network`, `pivot_root`, изолированные `/dev` и `/dev/shm`, `maskedPaths`/`readonlyPaths`), контроль ресурсов (`cgroups v2`, `setrlimit`), телеметрию, запуск из OCI bundle (`config.json`), переключение UID/GID, сброс POSIX capabilities, `PR_SET_NO_NEW_PRIVS` и фильтрацию системных вызовов через нативный cBPF `seccomp`.
 
 ---
 
@@ -25,19 +25,19 @@
 Рантайм использует двухпроцессную архитектуру с явной синхронизацией через анонимный канал `SyncPipe` (`pipe2(O_CLOEXEC)`):
 
 - **Родительский процесс (Supervisor):**
-  1. Разбирает CLI-аргументы (и при `--bundle` загружает/валидирует OCI `config.json`), проверяет привилегии (`EUID == 0`), канонизирует путь `rootfs` через `realpath()` и проверяет, что это каталог и не `/`.
+  1. Разбирает CLI-аргументы (и при `--bundle` загружает/валидирует OCI `config.json`), проверяет привилегии (`EUID == 0`), валидирует `rlimits` и пути `maskedPaths`/`readonlyPaths`, при наличии профиля `seccomp` заранее компилирует cBPF-программу, канонизирует путь `rootfs` через `realpath()` и проверяет, что это каталог и не `/`.
   2. Выделяет стек потомка `MmapStack` размером **256 КБ** + нижняя защитная страница `PROT_NONE` через `mmap`/`mprotect` для защиты от переполнения стека.
-  3. Создаёт процесс контейнера вызовом `clone(CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | SIGCHLD)` и устанавливает перехватчики сигналов (`ScopedParentSignals`) и RAII-страж потомка (`ScopedChildProcess`).
+  3. Создаёт процесс контейнера вызовом `clone(CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC [| CLONE_NEWNET] | SIGCHLD)` и устанавливает перехватчики сигналов (`ScopedParentSignals`) и RAII-страж потомка (`ScopedChildProcess`).
   4. Создаёт контрольную группу `/sys/fs/cgroup/catbox/<id>`, применяет лимиты `--memory` (`memory.max` и best-effort `memory.swap.max=0`), `--cpu` (`cpu.max`), `--pids` (`pids.max`) и записывает хостовый PID потомка в `cgroup.procs`.
   5. Разблокирует дочерний процесс байтом синхронизации (`SyncPipe::notify_proceed()`), дожидается завершения (`waitpid`), при необходимости собирает метрики из `cgroupfs`, удаляет контрольную группу по RAII и при наличии `--stats`/`--stats-json` выводит статистику в `stderr`.
 
 - **Дочерний процесс (Container Init, `PID 1` внутри контейнера):**
   1. Устанавливает `PR_SET_PDEATHSIG = SIGKILL`, чтобы не пережить аварийную гибель родителя, и блокируется на `SyncPipe::wait_proceed()` до полной настройки cgroup.
   2. Создаёт новую сессию `setsid()`, если передан `--new-session` или `stdin` не является TTY.
-  3. Настраивает UTS hostname (`sethostname`).
-  4. Переводит монтирования в приватный режим (`MS_REC | MS_PRIVATE`), делает bind-mount `rootfs`, выполняет `chdir(rootfs)` → `pivot_root(".", ".")` → `umount2(".", MNT_DETACH)` → `chdir("/")`.
-  5. Проверяет `lstat` и монтирует `/proc` (`nosuid, nodev, noexec`) и изолированный `/dev` на `tmpfs` (6 узлов символьных устройств и 4 симлинка стандартных потоков), затем при `--readonly` / `root.readonly: true` перемонтирует `/` с `MS_REMOUNT | MS_RDONLY`.
-  6. Закрывает лишние файловые дескрипторы (`close_range` или обход `/proc/self/fd`), очищает и формирует окружение (`clearenv()` + `setenv`), применяет целевые `uid`/`gid`, POSIX capabilities и `PR_SET_NO_NEW_PRIVS`, после чего вызывает `execvp()`.
+  3. Настраивает UTS hostname (`sethostname`) и при `NetworkMode::None` поднимает интерфейс обратной петли `lo` (`ioctl(SIOCSIFFLAGS, IFF_UP)`).
+  4. Переводит монтирования в приватный режим (`MS_REC | MS_PRIVATE`), делает bind-mount `rootfs`, выполняет `chdir(rootfs)` -> `pivot_root(".", ".")` -> `umount2(".", MNT_DETACH)` -> `chdir("/")`.
+  5. Проверяет `lstat` и монтирует `/proc` (`nosuid, nodev, noexec`), изолированный `/dev` (`tmpfs`), при необходимости `/dev/shm` (`tmpfs`, `mode=1777, nosuid, nodev, noexec`), применяет `readonlyPaths` и `maskedPaths` (с проверкой каждого сегмента на отсутствие симлинков), затем при `root.readonly: true` перемонтирует `/` с `MS_REMOUNT | MS_RDONLY`.
+  6. Закрывает лишние файловые дескрипторы (`close_range` или обход `/proc/self/fd`), очищает окружение (`clearenv()` + `setenv`), применяет `setrlimit` (`process.rlimits`), сбрасывает capabilities и переключает `uid`/`gid`, устанавливает `PR_SET_NO_NEW_PRIVS` и фильтр `seccomp` (`SECCOMP_SET_MODE_FILTER`), после чего вызывает `execvp()`.
 
 ---
 
@@ -65,6 +65,7 @@ sudo apt-get install -y build-essential cmake curl pkg-config libcap-dev nlohman
 | `CATBOX_FETCH_NLOHMANN_JSON` | `ON` | Автоматически загружать `nlohmann/json` `v3.11.3` (SHA-256 проверен) через `FetchContent`, если пакет не найден локально |
 | `CATBOX_BUILD_TESTS` | `ON` | Собирать исполняемый файл модульных тестов `catbox_tests` и регистрировать `catbox_unit_tests` в CTest |
 | `CATBOX_ENABLE_LTO` | `ON` | Включать межмодульную оптимизацию (IPO/LTO) для конфигураций `Release` и `MinSizeRel` (если поддерживается компилятором) |
+| `CATBOX_REQUIRE_LIBCAP` | `ON` | Требовать наличие `libcap` и `<sys/capability.h>` на Linux на этапе конфигурации CMake (ошибка конфигурации при отсутствии `libcap-dev`) |
 
 Строгие флаги предупреждений (`-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow`) и `_GNU_SOURCE` включены в `CMakeLists.txt` для всех целей.
 
@@ -104,7 +105,7 @@ chmod +x scripts/fetch_rootfs.sh
 | Вызов | Назначение | Требует `root` |
 |---|---|---|
 | `catbox --help`, `catbox -h`, `catbox` | Показать общую справку по CLI и выйти с кодом `0` | Нет |
-| `catbox --version`, `catbox -v` | Вывести версию (`catbox 0.1.0 (Linux C++17 container runtime)`) | Нет |
+| `catbox --version`, `catbox -v` | Вывести версию (`catbox 0.2.0 (Linux C++17 container runtime)`) | Нет |
 | `catbox spec [OPTIONS]` | Сгенерировать шаблон OCI `config.json` | Нет |
 | `catbox spec --help`, `catbox spec -h` | Показать справку по подкоманде `spec` | Нет |
 | `catbox run [OPTIONS] --rootfs <PATH> [--] <CMD> [ARGS...]` | Запустить контейнер из каталога `rootfs` | Да (`EUID 0`) |
@@ -133,6 +134,7 @@ chmod +x scripts/fetch_rootfs.sh
 | `--id <ID>` | `1..64` симв. `[a-zA-Z0-9._-]` | `cg-<PID>` (или из `cgroupsPath`) | Имя подкаталога в `/sys/fs/cgroup/catbox/<ID>` и `containerId` в статистике. Не может начинаться с `.` или `-`, запрещено `..`. Повторное использование активного ID отклоняется (`EEXIST`). |
 | `--hostname <NAME>` | `1..64` симв. `[a-zA-Z0-9.-]` | `catbox` (или из OCI) | Имя хоста в UTS-пространстве имён контейнера. Запрещены крайние `-` и `.`, а также последовательности `..`, `.-`, `-.`. |
 | `--user <UID[:GID]>`, `-u` | `<UID>` или `<UID>:<GID>` (`uint32`) | `0:0` (или `process.user`) | Числовые идентификаторы пользователя и группы внутри контейнера. Если указан только `UID`, то `GID = UID`. Дополнительные группы сбрасываются через `setgroups(0, nullptr)`. |
+| `--net <none\|host>` | `none` или `host` | `host` для `--rootfs` (или из `linux.namespaces`) | В режиме `none` создаёт изолированное сетевое пространство имён (`CLONE_NEWNET`) и поднимает интерфейс `lo`. В режиме `host` контейнер использует сетевой стек хоста. |
 
 ### Ограничения ресурсов (`cgroups v2`)
 
@@ -141,6 +143,8 @@ chmod +x scripts/fetch_rootfs.sh
 | `--memory <LIMIT>` | Целое `>= 4096` Б или с суффиксом | Без лимита | Поддерживаются суффиксы (без учёта регистра): `B`, `K`/`KB`/`KiB` (`×1024`), `M`/`MB`/`MiB` (`×1024²`), `G`/`GB`/`GiB` (`×1024³`). Выравнивается **вниз** по размеру страницы ядра и записывается в `memory.max`. Дополнительно пытается отключить swap (`memory.swap.max=0`, при `ENOENT` игнорируется). |
 | `--cpu <CORES>` | Десятичное число `0.01..1000000` | Без лимита | Лимит ядра в долях (точность до `0.00001`). Переводится в `<quota_us> 100000` в `cpu.max` (`quota_us >= 1000` мкс, период `100000` мкс). Например: `0.25` → `25000 100000`, `1.5` → `150000 100000`. |
 | `--pids <COUNT>` | Целое `1..4194304` | Без лимита | Максимальное число процессов и потоков в контейнере (`pids.max`) для защиты от fork-бомб. |
+| `--shm-size <LIMIT>` | Размер `>= 4096` Б с суффиксом | `64M` | Размер `tmpfs`, монтируемой в `/dev/shm` (`mode=1777`, `nosuid,nodev,noexec`). Поддерживает те же суффиксы, что и `--memory`. |
+| `--rlimit <TYPE=SOFT[:HARD]>` | Имя `RLIMIT_*` (повторяемый) | — | Устанавливает лимит процесса через `setrlimit` (например `nofile=1024:4096`, `core=0`, `memlock=unlimited`). Если `:HARD` опущено, `hard = soft`. |
 
 ### Привилегии и безопасность
 
@@ -150,6 +154,10 @@ chmod +x scripts/fetch_rootfs.sh
 | `--cap-add <CAP\|ALL>` | Имя capability или `ALL` (повторяемый) | — | Добавляет возможность в наборы `bounding`, `effective` и `permitted` **после** выполнения всех `--cap-drop`. Типовой шаблон безопасного минимума: `--cap-drop ALL --cap-add CAP_NET_BIND_SERVICE`. |
 | `--no-new-privileges` | Флаг | Вкл. для `--rootfs` | Вызывает `prctl(PR_SET_NO_NEW_PRIVS, 1)` перед `execvp`, необратимо блокируя SUID/file-caps повышение привилегий. Взаимоисключим с `--allow-new-privileges`. |
 | `--allow-new-privileges` | Флаг | Выкл. | Отключает вызов `PR_SET_NO_NEW_PRIVS` (включая переопределение `process.noNewPrivileges: true` из `config.json`). Взаимоисключим с `--no-new-privileges`. |
+| `--seccomp <FILE>` | Путь к JSON-файлу | Профиль по умолчанию для `--rootfs` | Загружает OCI-профиль `seccomp` (корневой объект `{"defaultAction": ...}` или `{"seccomp": {...}}`) и компилирует его в cBPF. Взаимоисключим с `--no-seccomp`. |
+| `--no-seccomp` | Флаг | Выкл. | Отключает фильтр системных вызовов `seccomp` (как дефолтный при `--rootfs`, так и `linux.seccomp` из `config.json`). Взаимоисключим с `--seccomp`. |
+| `--mask-path <PATH>` | Абсолютный не-корневой путь без `..` (повторяемый) | 11 системных путей для `--rootfs` | Добавляет нормализованный путь в `maskedPaths` (`/dev/null` для файла или пустая read-only `tmpfs` `mode=755,size=0` для каталога). Корневой путь (`/`, `//`, `/.`) отклоняется. |
+| `--readonly-path <PATH>` | Абсолютный путь без `..` (повторяемый) | 5 системных путей для `--rootfs` | Добавляет нормализованный путь в `readonlyPaths` (bind-mount + remount `MS_RDONLY`). |
 
 ### Диагностика, телеметрия и терминал
 
@@ -198,14 +206,18 @@ chmod +x scripts/fetch_rootfs.sh
 | `process.cwd` | Опционально (`"/"`) | Абсолютный путь рабочего каталога внутри контейнера (должен начинаться с `/`). |
 | `process.noNewPrivileges` | Опционально (`false` при парсинге, `true` в шаблоне `spec`) | Управляет `prctl(PR_SET_NO_NEW_PRIVS, 1)`. |
 | `process.capabilities` | Опционально | Наборы `bounding`, `effective`, `inheritable`, `permitted`, `ambient` (каждый элемент — валидное имя вида `CAP_...` в верхнем регистре; если секция не задана, применяется стандартный профиль из 11 возможностей `--rootfs`). |
-| `mounts` | Опционально | Валидируются `destination` (должен начинаться с `/`), `type`, `source`, `options`. При запуске контейнера `catbox` монтирует `/proc` и `/dev` (`tmpfs`). |
+| `process.rlimits` | Опционально | Массив объектов `{"type": "RLIMIT_...", "hard": N, "soft": M}` (`soft <= hard`, без дубликатов `type`). В шаблоне `spec` по умолчанию: `RLIMIT_NOFILE = 1024`. |
+| `mounts` | Опционально | Валидируются `destination` (должен начинаться с `/`), `type`, `source`, `options`. При запуске (`--bundle`) поддерживаются стандартные точки `/proc` (`proc`), `/dev` (`tmpfs`) и `/dev/shm` (`tmpfs`, с учётом `size=...`); неподдерживаемые пользовательские `mounts[]` (например `bind`) явно отклоняются. |
 | `linux.cgroupsPath` | Опционально | Допускается формат `<id>` или `/catbox/<id>` / `catbox/<id>`, где `<id>` соответствует `is_valid_container_id`. |
-| `linux.namespaces` | Опционально | Допустимые типы: `pid`, `network`, `mount`, `ipc`, `uts`, `user`, `cgroup`, `time`. Непустое поле `path` (join к чужому namespace) отклоняется с явной ошибкой; рантайм всегда создаёт 4 собственных namespace (`pid`, `mount`, `uts`, `ipc`). |
+| `linux.namespaces` | Опционально | Синтаксически валидируются `pid`, `network`, `mount`, `ipc`, `uts`, `user`, `cgroup`, `time` (без дубликатов). При запуске (`--bundle`) поддерживаются `pid`, `mount`, `uts`, `ipc` и `network` (`CLONE_NEWNET` + `lo`); непустое поле `path`, а также неподдерживаемые типы `user`, `cgroup`, `time` явно отклоняются (fail-closed). |
+| `linux.maskedPaths` | Опционально | Массив абсолютных не-корневых путей без `..` для маскирования (`/dev/null` или пустая read-only `tmpfs` `mode=755,size=0`). В `catbox spec` содержит 11 стандартных путей ядра. |
+| `linux.readonlyPaths` | Опционально | Массив абсолютных путей без `..` для перемонтирования в read-only (`MS_RDONLY`). В `catbox spec` содержит 5 стандартных путей `/proc/*`. |
+| `linux.seccomp` | Опционально | Профиль фильтрации системных вызовов (`defaultAction`, `defaultErrnoRet`, `architectures`, `syscalls[]` с `names`, `action`, `errnoRet`, `args[]`). В `catbox spec` содержит профиль по умолчанию (блокирует 59 опасных сисколлов с `EPERM`, `clone3` с `ENOSYS` и `clone` с флагами `CLONE_NEW*` с `EPERM`). |
 | `linux.resources.memory.limit` | Опционально | Лимит памяти в байтах (`>= 4096`) или `-1` (без лимита). |
 | `linux.resources.cpu.quota` / `period` | Опционально | Квота `>= 1000` мкс (или `-1` без лимита) и период `1000..1000000` мкс (по умолчанию `100000`). |
 | `linux.resources.pids.limit` | Опционально | Лимит процессов `1..4194304` или `-1` (без лимита). |
 
-Все строковые поля в OCI `config.json` дополнительно проверяются на отсутствие встроенного нулевого байта (`\0` / `\u0000`).
+Все строковые поля в OCI `config.json` дополнительно проверяются на отсутствие встроенного нулевого байта (`\0` / `\u0000`), а максимальный размер загружаемого файла `config.json` и `--seccomp` ограничен `4 MiB`.
 
 ### Приоритет переопределения при `catbox run --bundle`
 
@@ -217,7 +229,12 @@ chmod +x scripts/fetch_rootfs.sh
 - `--memory`, `--cpu`, `--pids` → заменяют соответствующие лимиты `linux.resources`;
 - аргументы `<CMD> [ARGS...]` в CLI → заменяют `process.args`;
 - `--cap-drop` / `--cap-add` → применяются поверх наборов `process.capabilities` (или профиля по умолчанию, если `process.capabilities` отсутствует);
-- `--no-new-privileges` / `--allow-new-privileges` → заменяют `process.noNewPrivileges`.
+- `--no-new-privileges` / `--allow-new-privileges` → заменяют `process.noNewPrivileges`;
+- `--net none|host` → переопределяет наличие `network` в `linux.namespaces`;
+- `--shm-size` → включает и задаёт размер `/dev/shm`;
+- `--rlimit` → добавляет или переопределяет конкретный `type` в `process.rlimits`;
+- `--mask-path` / `--readonly-path` → добавляют пути к `linux.maskedPaths` / `linux.readonlyPaths`;
+- `--seccomp` / `--no-seccomp` → заменяют или отключают `linux.seccomp`.
 
 ### Пример `config.json`
 
@@ -242,20 +259,33 @@ chmod +x scripts/fetch_rootfs.sh
       "inheritable": [],
       "permitted": ["CAP_NET_BIND_SERVICE"],
       "ambient": []
-    }
+    },
+    "rlimits": [
+      { "type": "RLIMIT_NOFILE", "hard": 1024, "soft": 1024 }
+    ]
   },
   "mounts": [
     { "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] },
-    { "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] }
+    { "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] },
+    { "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=16M"] }
   ],
   "linux": {
     "cgroupsPath": "/catbox/app-box",
     "namespaces": [
       { "type": "pid" },
+      { "type": "network" },
       { "type": "mount" },
       { "type": "uts" },
       { "type": "ipc" }
     ],
+    "maskedPaths": ["/proc/kcore", "/sys/firmware"],
+    "readonlyPaths": ["/proc/sys", "/proc/sysrq-trigger"],
+    "seccomp": {
+      "defaultAction": "SCMP_ACT_ALLOW",
+      "syscalls": [
+        { "names": ["keyctl", "mount", "unshare", "ptrace"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1 }
+      ]
+    },
     "resources": {
       "memory": { "limit": 67108864 },
       "cpu": { "quota": 50000, "period": 100000 },
@@ -269,14 +299,21 @@ chmod +x scripts/fetch_rootfs.sh
 
 ## 7. Модель изоляции и безопасности
 
-- **Пространства имён (4 namespace):**
+- **Пространства имён (4 обязательных + опциональный `network`):**
   - `CLONE_NEWPID` — изолированное дерево процессов; запускаемая команда получает `PID = 1`; при завершении `PID 1` ядро уничтожает все осиротевшие дочерние процессы контейнера.
   - `CLONE_NEWNS` — независимая таблица монтирований с `MS_REC | MS_PRIVATE` и `pivot_root(".", ".")` + `umount2(".", MNT_DETACH)`.
   - `CLONE_NEWUTS` — изолированный `hostname`.
   - `CLONE_NEWIPC` — изолированные SysV SHM, семафоры и очереди сообщений POSIX/SysV.
-- **Изолированные `/proc` и `/dev`:**
-  - Перед монтированием `/proc` и `/dev` вызывается `lstat`: символические ссылки и не-каталоги в rootfs отклоняются (защита от symlink-подмены хостовых директорий).
-  - `/dev` монтируется на свежую `tmpfs` (`MS_NOSUID | MS_NOEXEC | MS_STRICTATIME`, `mode=755,size=65536k`) и содержит только 6 символьных устройств с правами `0666` (`null` `1:3`, `zero` `1:5`, `full` `1:7`, `random` `1:8`, `urandom` `1:9`, `tty` `5:0`) и 4 символические ссылки (`fd` → `/proc/self/fd`, `stdin` → `/proc/self/fd/0`, `stdout` → `/proc/self/fd/1`, `stderr` → `/proc/self/fd/2`).
+  - `CLONE_NEWNET` (при `--net none` или `"type": "network"` в OCI) — собственный сетевой стек ядра с автоматическим поднятием loopback-интерфейса `lo` (`127.0.0.1` / `::1`) и без доступа к сетевым интерфейсам и портам хоста.
+- **Изолированные `/proc`, `/dev`, `/dev/shm`, `maskedPaths` и `readonlyPaths`:**
+  - Перед монтированием `/proc`, `/dev`, `/dev/shm`, `readonlyPaths` и `maskedPaths` выполняется проверка `lstat` (для `maskedPaths`/`readonlyPaths` — каждого сегмента пути): символические ссылки отклоняются.
+  - `/dev` монтируется на свежую `tmpfs` (`MS_NOSUID | MS_NOEXEC | MS_STRICTATIME`, `mode=755,size=65536k`) и содержит 6 символьных устройств (`0666`) и 4 символические ссылки (`fd`, `stdin`, `stdout`, `stderr`).
+  - `/dev/shm` монтируется на отдельную `tmpfs` (`MS_NOSUID | MS_NODEV | MS_NOEXEC`, `mode=1777`, размер `--shm-size`, по умолчанию `64M`).
+  - `readonlyPaths` (5 путей `/proc/*` по умолчанию) переводятся в read-only рекурсивно через `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` (с fallback на `MS_BIND | MS_REMOUNT | MS_RDONLY` на ядрах `< 5.12`); `maskedPaths` (11 путей `/proc/*` и `/sys/*` по умолчанию) перекрываются `/dev/null` (файлы) или пустой read-only `tmpfs` `mode=755,size=0` (каталоги). Все пути предварительно канонизируются и дедуплицируются, а попытка замаскировать корень (`/`, `//`, `/.`) отклоняется на этапе валидации.
+- **Нативный `seccomp` (cBPF):**
+  - Компилируется до `clone()` без внешней библиотеки `libseccomp`, проверяет `seccomp_data.arch`, безусловно отсекает x32 ABI на `x86_64` (включая профили с `SCMP_ACT_ALLOW` и `SCMP_ACT_LOG`) и ищет номер сисколла в сбалансированном бинарном дереве `O(log N)` с поддержкой 64-битных сравнений аргументов.
+  - Профиль по умолчанию блокирует 59 опасных сисколлов (`EPERM`, включая `io_uring_*`, `name_to_handle_at`, `modify_ldt`, `vhangup`, `memfd_secret`), отклоняет `clone3` с `ENOSYS` (для прозрачного fallback `glibc` на `clone`) и запрещает создание новых пространств имён через `clone` с флагами `CLONE_NEW*` (`EPERM`).
+  - При `noNewPrivileges=true` фильтр устанавливается после сброса capabilities и `PR_SET_NO_NEW_PRIVS`. При `--allow-new-privileges` (`noNewPrivileges=false`) фильтр устанавливается непосредственно перед сбросом capabilities (пока процесс ещё имеет `CAP_SYS_ADMIN`), сохраняя `NoNewPrivs: 0` и активный `Seccomp: 2`; при использовании строгого allowlist-профиля (`defaultAction: "SCMP_ACT_ERRNO"`) совместно с `--allow-new-privileges` в профиле должны быть разрешены системные вызовы завершающей инициализации (`prctl`, `capget`, `capset`, `setgroups`, `setresgid`, `setresuid`, `execve`).
 - **Гигиена дескрипторов и окружения:**
   - Все унаследованные FD `>= 3` закрываются через `SYS_close_range(..., CLOSE_RANGE_CLOEXEC)` (или fallback через `/proc/self/fd`).
   - В режиме `--rootfs` переменные окружения очищаются через `clearenv()`, и задаётся минимальный набор:
@@ -288,8 +325,8 @@ chmod +x scripts/fetch_rootfs.sh
   - **В шаблоне `catbox spec` (3 возможности):** `CAP_AUDIT_WRITE`, `CAP_KILL`, `CAP_NET_BIND_SERVICE`.
   - **Инварианты:** каждая возможность из `effective` обязана присутствовать в `permitted`; каждая возможность из `ambient` обязана присутствовать в `permitted`, `inheritable` и `bounding`.
 - **Последовательность переключения UID/GID и capabilities:**
-  1. `prctl(PR_CAP_AMBIENT_CLEAR_ALL)` и удаление лишних бит bounding set (`PR_CAPBSET_DROP`) выполняются пока процесс ещё `uid == 0`.
-  2. При ненулевом `uid` или `gid`: сброс дополнительных групп (`setgroups(0, nullptr)`), `setresgid(gid, gid, gid)`, установка `PR_SET_KEEPCAPS=1`, `setresuid(uid, uid, uid)`, сброс `PR_SET_KEEPCAPS=0`.
+  1. `prctl(PR_CAP_AMBIENT_CLEAR_ALL)`, удаление лишних бит bounding set (`PR_CAPBSET_DROP`) и безусловный сброс дополнительных групп хоста (`setgroups(0, nullptr)`, в том числе при `uid=0, gid=0`) выполняются пока процесс ещё `uid == 0`.
+  2. При ненулевом `uid` или `gid`: `setresgid(gid, gid, gid)`, установка `PR_SET_KEEPCAPS=1`, `setresuid(uid, uid, uid)`, сброс `PR_SET_KEEPCAPS=0`.
   3. Запись целевых `permitted`/`effective`/`inheritable` через `libcap` (`cap_set_proc`) и поднятие `ambient` (`PR_CAP_AMBIENT_RAISE`).
   4. Установка необратимого `prctl(PR_SET_NO_NEW_PRIVS, 1)` (если включено).
 
@@ -382,14 +419,14 @@ CPU (всего):        14.45 мс (user: 9.10 мс, system: 5.35 мс)
 
 ### Набор стресс- и изоляционных тестов (`scripts/stress_test.sh`)
 
-Запускает 17 сквозных проверок на реальных контейнерах (PID/UTS/Mount/IPC namespaces, гигиена FD/`env`, эскалация `SIGTERM`, `OOM` при `memory.max`, однопоточный и 4-поточный троттлинг `cpu.max`, fork-бомба по `pids.max`, OCI bundle + read-only + `user`, capabilities/`PR_SET_NO_NEW_PRIVS`/`--user`, атака симлинками на `/dev` и `/proc`, параллельный всплеск, коллизия `--id`, серийное профилирование и аудит утечек):
+Запускает 21 сквозную проверку на реальных контейнерах (PID/UTS/Mount/IPC namespaces, гигиена FD/`env`, эскалация `SIGTERM`, `OOM` при `memory.max`, однопоточный и 4-поточный троттлинг `cpu.max`, fork-бомба по `pids.max`, OCI bundle + read-only + `user`, capabilities/`PR_SET_NO_NEW_PRIVS`/`--user`, атака симлинками на `/dev` и `/proc`, `maskedPaths`/`readonlyPaths`, `seccomp` + `--seccomp` + `--no-seccomp`, `/dev/shm` + `--rlimit`, `CLONE_NEWNET` `--net none|host` + `lo`, параллельный всплеск, коллизия `--id`, серийное профилирование и аудит утечек):
 
 | Флаг | По умолчанию | Описание |
 |---|---|---|
 | `--catbox <PATH>` | `./build/catbox` или `./build-release/catbox` | Путь к тестируемому бинарнику `catbox` |
 | `--rootfs <PATH>` | `./.rootfs/busybox` | Путь к подготовленному rootfs |
-| `--parallel <N>` | `16` | Число одновременно запускаемых контейнеров (сценарий 16) |
-| `--seq <N>` | `30` | Число последовательных запусков для профилирования (сценарий 17) |
+| `--parallel <N>` | `16` | Число одновременно запускаемых контейнеров (сценарий 20) |
+| `--seq <N>` | `30` | Число последовательных запусков для профилирования (сценарий 21) |
 | `--report <FILE>` | — | Сохранить сводный JSON-отчёт стресс-тестирования |
 | `--help`, `-h` | — | Справка (работает без прав `root`) |
 

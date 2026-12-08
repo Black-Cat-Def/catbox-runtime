@@ -83,9 +83,20 @@ jobs:
           RUN_HELP="$(./build/catbox run --help)"
           printf '%s\n' "${RUN_HELP}" | grep -q -- '--stats'
           printf '%s\n' "${RUN_HELP}" | grep -q -- '--stats-json'
+          printf '%s\n' "${RUN_HELP}" | grep -q -- '--net'
+          printf '%s\n' "${RUN_HELP}" | grep -q -- '--shm-size'
+          printf '%s\n' "${RUN_HELP}" | grep -q -- '--rlimit'
+          printf '%s\n' "${RUN_HELP}" | grep -q -- '--seccomp'
+          printf '%s\n' "${RUN_HELP}" | grep -q -- '--no-seccomp'
+          printf '%s\n' "${RUN_HELP}" | grep -q -- '--mask-path'
+          printf '%s\n' "${RUN_HELP}" | grep -q -- '--readonly-path'
           ./build/catbox spec --help >/dev/null
           if ./build/catbox run --stats --stats-json --rootfs /tmp /bin/true 2>/dev/null; then
             echo "Expected mutually exclusive --stats and --stats-json to fail"
+            exit 1
+          fi
+          if ./build/catbox run --seccomp /tmp/sec.json --no-seccomp --rootfs /tmp /bin/true 2>/dev/null; then
+            echo "Expected mutually exclusive --seccomp and --no-seccomp to fail"
             exit 1
           fi
           SPEC_DIR="$(mktemp -d)"
@@ -94,6 +105,12 @@ jobs:
           grep -q '"ociVersion": "1.0.2"' "${SPEC_DIR}/config.json"
           grep -q '"hostname": "ci-spec-box"' "${SPEC_DIR}/config.json"
           grep -q '"path": ".rootfs/busybox"' "${SPEC_DIR}/config.json"
+          grep -q '"seccomp"' "${SPEC_DIR}/config.json"
+          grep -q '"maskedPaths"' "${SPEC_DIR}/config.json"
+          grep -q '"readonlyPaths"' "${SPEC_DIR}/config.json"
+          grep -q '"/dev/shm"' "${SPEC_DIR}/config.json"
+          grep -q '"rlimits"' "${SPEC_DIR}/config.json"
+          grep -q '"network"' "${SPEC_DIR}/config.json"
           if ./build/catbox spec --bundle "${SPEC_DIR}" 2>/dev/null; then
             echo "Expected catbox spec without --force to fail on existing config.json"
             rm -rf "${SPEC_DIR}"
@@ -387,6 +404,31 @@ jobs:
           test ! -d /sys/fs/cgroup/catbox/ci-stats-json
           rm -f "${STATS_JSON}"
 
+          SEC_ON="$(sudo ./build/catbox run --id ci-sec-on --rootfs .rootfs/busybox /bin/grep '^Seccomp:' /proc/1/status)"
+          printf '%s\n' "${SEC_ON}" | grep -Eq '^Seccomp:[[:space:]]*2$'
+          SEC_OFF="$(sudo ./build/catbox run --id ci-sec-off --no-seccomp --rootfs .rootfs/busybox /bin/grep '^Seccomp:' /proc/1/status)"
+          printf '%s\n' "${SEC_OFF}" | grep -Eq '^Seccomp:[[:space:]]*0$'
+
+          sudo ./build/catbox run --id ci-stage5-fs --shm-size 8M --rlimit nofile=64 --net none --rootfs .rootfs/busybox /bin/sh -c '
+            set -eu
+            grep -q "shm /dev/shm tmpfs" /proc/mounts
+            test "$(stat -c "%a" /dev/shm)" = "1777"
+            if [ -e /proc/kcore ]; then
+              test "$(wc -c < /proc/kcore)" = "0"
+            fi
+            if [ -e /proc/sysrq-trigger ]; then
+              if echo h > /proc/sysrq-trigger 2>/dev/null; then
+                exit 1
+              fi
+            fi
+            test "$(ulimit -n)" = "64"
+            IFACES="$(awk -F: "NR>2 {gsub(/ /,\"\",\$1); print \$1}" /proc/net/dev)"
+            test "${IFACES}" = "lo"
+          '
+          test ! -d /sys/fs/cgroup/catbox/ci-sec-on
+          test ! -d /sys/fs/cgroup/catbox/ci-sec-off
+          test ! -d /sys/fs/cgroup/catbox/ci-stage5-fs
+
       - name: Stress tests (isolation and cgroups v2 limits)
         run: |
           chmod +x scripts/stress_test.sh
@@ -426,6 +468,7 @@ jobs:
               assert b["minimal"][key]["medianMs"] > 0, (key, b)
           for key in ("catbox_rootfs_limits", "catbox_bundle_limits", "crun_bundle_limits", "runc_bundle_limits"):
               assert b["limits"][key]["medianMs"] > 0, (key, b)
+          assert b["catboxDefault"]["medianMs"] > 0, b
           assert b["crunDefault"]["medianMs"] > 0, b
           assert b["runcDefault"]["medianMs"] > 0, b
           for rt in ("catbox", "crun", "runc"):

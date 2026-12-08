@@ -112,12 +112,12 @@ fi
 echo "fetch_rootfs: создание символических ссылок апплетов BusyBox"
 (
     cd "${ROOTFS_DIR}/bin"
-    for cmd in $(./busybox --list); do
-        if [ "${cmd}" = "busybox" ]; then
+    while IFS= read -r cmd; do
+        if [ -z "${cmd}" ] || [ "${cmd}" = "busybox" ]; then
             continue
         fi
         ln -sf busybox "${cmd}"
-    done
+    done < <(./busybox --list)
 )
 
 echo "fetch_rootfs: rootfs готов: ${ROOTFS_DIR}"

@@ -183,7 +183,7 @@ wait_for_ready_file() {
     local label="$3"
     local _
     for _ in $(seq 1 100); do
-        if [ -f "${ready_file}" ] && grep -qx 'READY' "${ready_file}" 2>/dev/null; then
+        if [ -f "${ready_file}" ] && grep -Eq '^READY( [0-9]+)?$' "${ready_file}" 2>/dev/null; then
             return 0
         fi
         if ! kill -0 "${pid}" 2>/dev/null; then
@@ -216,7 +216,7 @@ echo "CPU на хосте: $(nproc)"
 echo "catbox: ${CATBOX_BIN}"
 echo "rootfs: ${ROOTFS_SRC}"
 
-echo "=== [1/17] Подготовка временного rootfs и статического stress_worker ==="
+echo "=== [1/21] Подготовка временного rootfs и статического stress_worker ==="
 ROOTFS="${WORK_DIR}/rootfs"
 mkdir -p "${ROOTFS}"
 cp -a "${ROOTFS_SRC}/." "${ROOTFS}/"
@@ -225,7 +225,7 @@ cp "${ROOTFS}/bin/stress_worker" "${WORK_DIR}/host_stress_worker"
 chmod +x "${ROOTFS}/bin/stress_worker" "${WORK_DIR}/host_stress_worker"
 pass "1. Временный rootfs и статический C-воркер готовы"
 
-echo "=== [2/17] Изоляция PID namespace и уборка дочерних процессов ==="
+echo "=== [2/21] Изоляция PID namespace и уборка дочерних процессов ==="
 HOST_PID1_COMM="$(cat /proc/1/comm)"
 ORPHAN_TAG="catbox-orphan-$$"
 PID_OUT="$("${CATBOX_BIN}" run --id stress-pid --rootfs "${ROOTFS}" /bin/sh -c 'echo "MYPID=$$"; ls /proc | grep -E "^[0-9]+$" | wc -l; /bin/sh -c "sleep 30" "$1" >/dev/null 2>&1 &' _ "${ORPHAN_TAG}")"
@@ -241,7 +241,7 @@ fi
 test ! -d /sys/fs/cgroup/catbox/stress-pid
 pass "2. PID namespace изолирован (${HOST_PID1_COMM} скрыт, процессов=${PROC_CNT}, сирота убран)"
 
-echo "=== [3/17] Изоляция UTS namespace (hostname) ==="
+echo "=== [3/21] Изоляция UTS namespace (hostname) ==="
 HOST_NAME_BEFORE="$(hostname)"
 CONT_HOST="$("${CATBOX_BIN}" run --id stress-uts --rootfs "${ROOTFS}" --hostname stress-uts-box /bin/hostname)"
 HOST_NAME_AFTER="$(hostname)"
@@ -250,10 +250,10 @@ test "${HOST_NAME_BEFORE}" = "${HOST_NAME_AFTER}"
 test ! -d /sys/fs/cgroup/catbox/stress-uts
 pass "3. UTS hostname изолирован (контейнер=${CONT_HOST}, хост=${HOST_NAME_AFTER})"
 
-echo "=== [4/17] Изоляция Mount namespace, pivot_root и MS_PRIVATE ==="
+echo "=== [4/21] Изоляция Mount namespace, pivot_root и MS_PRIVATE ==="
 SENTINEL="${WORK_DIR}/host_sentinel"
 echo "secret_host_file" > "${SENTINEL}"
-"${CATBOX_BIN}" run --id stress-mnt --cap-add SYS_ADMIN --rootfs "${ROOTFS}" /bin/sh -c '
+"${CATBOX_BIN}" run --id stress-mnt --cap-add SYS_ADMIN --no-seccomp --rootfs "${ROOTFS}" /bin/sh -c '
 set -eu
 test ! -e "$1"
 test ! -e /.pivot_old
@@ -269,7 +269,7 @@ fi
 test ! -d /sys/fs/cgroup/catbox/stress-mnt
 pass "4. Mount namespace (MS_PRIVATE) и pivot_root подтверждены"
 
-echo "=== [5/17] Изоляция IPC namespace (SysV SHM) ==="
+echo "=== [5/21] Изоляция IPC namespace (SysV SHM) ==="
 "${WORK_DIR}/host_stress_worker" ipc-host-create "${SHM_HOST_KEY}"
 IPC_OUT="$("${CATBOX_BIN}" run --id stress-ipc --rootfs "${ROOTFS}" /bin/stress_worker ipc-check "${SHM_HOST_KEY}" "${SHM_CONT_KEY}")"
 echo "${IPC_OUT}"
@@ -278,7 +278,7 @@ printf '%s\n' "${IPC_OUT}" | grep -q 'IPC_ISOLATED_OK'
 test ! -d /sys/fs/cgroup/catbox/stress-ipc
 pass "5. SysV SHM изолирован в CLONE_NEWIPC"
 
-echo "=== [6/17] Гигиена переменных окружения и файловых дескрипторов ==="
+echo "=== [6/21] Гигиена переменных окружения и файловых дескрипторов ==="
 LEAK_FILE="${WORK_DIR}/secret_fd.txt"
 echo "TOP_SECRET_DATA" > "${LEAK_FILE}"
 HYGIENE_OUT="$(bash -c '
@@ -291,7 +291,7 @@ printf '%s\n' "${HYGIENE_OUT}" | grep -qx 'EXTRA_FDS=0'
 test ! -d /sys/fs/cgroup/catbox/stress-hygiene
 pass "6. Окружение очищено, унаследованный fd 7 закрыт (${HYGIENE_OUT})"
 
-echo "=== [7/17] Проброс SIGTERM и эскалация двойного SIGTERM в SIGKILL ==="
+echo "=== [7/21] Проброс SIGTERM и эскалация двойного SIGTERM в SIGKILL ==="
 TERM_READY="${WORK_DIR}/term.ready"
 "${CATBOX_BIN}" run --id stress-sig-term --rootfs "${ROOTFS}" /bin/stress_worker catch-term >"${TERM_READY}" &
 CB_PID=$!
@@ -333,7 +333,7 @@ assert d["exitCode"] == 137 and d["termSignal"] == 9, d
 test ! -d /sys/fs/cgroup/catbox/stress-sig-esc
 pass "7. Одиночный SIGTERM (42) и эскалация в SIGKILL (137, signal 9) подтверждены"
 
-echo "=== [8/17] Аллокация памяти в пределах лимита (16 MiB при --memory 32M) ==="
+echo "=== [8/21] Аллокация памяти в пределах лимита (16 MiB при --memory 32M) ==="
 MEM_OK_JSON="${WORK_DIR}/mem_ok.json"
 MEM_OK_OUT="$("${CATBOX_BIN}" run --stats-json --id stress-mem-ok --memory 32M --rootfs "${ROOTFS}" /bin/stress_worker mem-alloc 16 2>"${MEM_OK_JSON}")"
 echo "${MEM_OK_OUT}"
@@ -350,7 +350,7 @@ print("MEM_OK peakBytes=" + str(d["memory"]["peakBytes"]) + " limit=" + str(d["l
 test ! -d /sys/fs/cgroup/catbox/stress-mem-ok
 pass "8. Аллокация 16 MiB при лимите 32 MiB завершена успешно"
 
-echo "=== [9/17] Срабатывание OOM-killer (48 MiB при --memory 16M) ==="
+echo "=== [9/21] Срабатывание OOM-killer (48 MiB при --memory 16M) ==="
 MEM_OOM_JSON="${WORK_DIR}/mem_oom.json"
 set +e
 "${CATBOX_BIN}" run --stats-json --id stress-mem-oom --memory 16M --rootfs "${ROOTFS}" /bin/stress_worker mem-alloc 48 2>"${MEM_OOM_JSON}"
@@ -371,7 +371,7 @@ print("OOM_KILLED peakBytes=" + str(d["memory"]["peakBytes"]) + " wallTimeUsec="
 test ! -d /sys/fs/cgroup/catbox/stress-mem-oom
 pass "9. OOM-killer остановил превышение memory.max=16M (exit 137, signal 9)"
 
-echo "=== [10/17] Однопоточный CPU throttling (--cpu 0.25 за 1200 мс) ==="
+echo "=== [10/21] Однопоточный CPU throttling (--cpu 0.25 за 1200 мс) ==="
 CPU_1_JSON="${WORK_DIR}/cpu_1.json"
 CPU_1_OUT="$("${CATBOX_BIN}" run --stats-json --id stress-cpu-1 --cpu 0.25 --rootfs "${ROOTFS}" /bin/stress_worker cpu-burn 1200 2>"${CPU_1_JSON}")"
 echo "${CPU_1_OUT}"
@@ -390,7 +390,7 @@ print("CPU_1T wall=" + str(d["wallTimeUsec"]) + "us usage=" + str(d["cpu"]["usag
 test ! -d /sys/fs/cgroup/catbox/stress-cpu-1
 pass "10. Однопоточное ограничение cpu.max=0.25 подтверждено"
 
-echo "=== [11/17] Многопоточный CPU throttling (4 потока при --cpu 0.5 за 1200 мс) ==="
+echo "=== [11/21] Многопоточный CPU throttling (4 потока при --cpu 0.5 за 1200 мс) ==="
 CPU_MT_JSON="${WORK_DIR}/cpu_mt.json"
 CPU_MT_OUT="$("${CATBOX_BIN}" run --stats-json --id stress-cpu-mt --cpu 0.5 --rootfs "${ROOTFS}" /bin/stress_worker cpu-burn-mt 4 1200 2>"${CPU_MT_JSON}")"
 echo "${CPU_MT_OUT}"
@@ -407,7 +407,7 @@ print("CPU_4T wall=" + str(d["wallTimeUsec"]) + "us aggregate_usage=" + str(d["c
 test ! -d /sys/fs/cgroup/catbox/stress-cpu-mt
 pass "11. Совокупное ограничение cpu.max=0.50 для 4 потоков подтверждено"
 
-echo "=== [12/17] Защита от fork-бомбы (--pids 16, 100 попыток fork) ==="
+echo "=== [12/21] Защита от fork-бомбы (--pids 16, 100 попыток fork) ==="
 FORK_JSON="${WORK_DIR}/fork.json"
 FORK_OUT="$("${CATBOX_BIN}" run --stats-json --id stress-fork --pids 16 --memory 64M --rootfs "${ROOTFS}" /bin/stress_worker fork-bomb 100 350 2>"${FORK_JSON}")"
 echo "${FORK_OUT}"
@@ -426,7 +426,7 @@ print("FORK_BOMB pids_peak=" + str(d["pids"]["peak"]) + " pids_current=" + str(d
 test ! -d /sys/fs/cgroup/catbox/stress-fork
 pass "12. Fork-бомба сдержана (spawned=${SPAWNED}, blocked_EAGAIN=${FAILED_EA})"
 
-echo "=== [13/17] Полный жизненный цикл OCI bundle и переопределения CLI ==="
+echo "=== [13/21] Полный жизненный цикл OCI bundle и переопределения CLI ==="
 BUNDLE_DIR="${WORK_DIR}/oci-bundle"
 mkdir -p "${BUNDLE_DIR}"
 "${CATBOX_BIN}" spec --bundle "${BUNDLE_DIR}" --rootfs "${ROOTFS}" --hostname oci-default >/dev/null
@@ -480,7 +480,7 @@ printf '%s\n' "${OVR_OUT}" | grep -qx '0'
 test ! -d /sys/fs/cgroup/catbox/stress-oci-cg
 pass "13. OCI bundle, readonly rootfs, user 1000:2000, лимиты и CLI-переопределения подтверждены"
 
-echo "=== [14/17] Capabilities, PR_SET_NO_NEW_PRIVS, --user и /dev ==="
+echo "=== [14/21] Capabilities, PR_SET_NO_NEW_PRIVS, --user и /dev ==="
 SEC_OUT="$("${CATBOX_BIN}" run --id stress-sec --rootfs "${ROOTFS}" /bin/stress_worker sec-check)"
 echo "${SEC_OUT}"
 printf '%s\n' "${SEC_OUT}" | grep -qx 'SEC_OK'
@@ -494,6 +494,9 @@ done
 ALLOW_NNP="$("${CATBOX_BIN}" run --id stress-nnp0 --allow-new-privileges --rootfs "${ROOTFS}" /bin/grep '^NoNewPrivs:' /proc/1/status)"
 printf '%s\n' "${ALLOW_NNP}" | grep -Eq '^NoNewPrivs:[[:space:]]*0$'
 
+ROOT_GROUPS="$("${CATBOX_BIN}" run --id stress-groups0 --rootfs "${ROOTFS}" /bin/grep '^Groups:' /proc/1/status)"
+printf '%s\n' "${ROOT_GROUPS}" | grep -Eq '^Groups:[[:space:]]*$'
+
 USER_OUT="$("${CATBOX_BIN}" run --id stress-user0 --user 1000:2000 --rootfs "${ROOTFS}" /bin/id)"
 echo "${USER_OUT}"
 printf '%s\n' "${USER_OUT}" | grep -q 'uid=1000'
@@ -505,10 +508,11 @@ fi
 test ! -d /sys/fs/cgroup/catbox/stress-sec
 test ! -d /sys/fs/cgroup/catbox/stress-cap0
 test ! -d /sys/fs/cgroup/catbox/stress-nnp0
+test ! -d /sys/fs/cgroup/catbox/stress-groups0
 test ! -d /sys/fs/cgroup/catbox/stress-user0
 pass "14. Capabilities, PR_SET_NO_NEW_PRIVS, --user 1000:2000 и /dev подтверждены"
 
-echo "=== [15/17] Защита от подмены /dev и /proc символическими ссылками ==="
+echo "=== [15/21] Защита от подмены /dev и /proc символическими ссылками ==="
 for target_dir in dev proc; do
     BAD_ROOT="${WORK_DIR}/bad_root_${target_dir}"
     cp -a "${ROOTFS}" "${BAD_ROOT}"
@@ -525,7 +529,149 @@ for target_dir in dev proc; do
 done
 pass "15. Атака симлинками на /dev и /proc отклонена без утечек cgroup"
 
-echo "=== [16/17] Параллельный запуск (${PARALLEL_COUNT}) и защита от коллизии --id ==="
+echo "=== [16/21] Маскирование и защита путей ядра (maskedPaths и readonlyPaths) ==="
+mkdir -p "${ROOTFS}/etc/secret_dir"
+echo "top_secret" > "${ROOTFS}/etc/secret_dir/token"
+echo "secret_file_body" > "${ROOTFS}/etc/secret_file"
+"${CATBOX_BIN}" run --id stress-paths --cap-add SYS_ADMIN --no-seccomp \
+    --mask-path /etc/secret_dir --mask-path /etc/secret_file \
+    --readonly-path /etc \
+    --rootfs "${ROOTFS}" /bin/sh -c '
+set -eu
+if [ -e /proc/kcore ]; then
+    test "$(wc -c < /proc/kcore)" = "0"
+fi
+if [ -e /proc/sysrq-trigger ]; then
+    if echo h > /proc/sysrq-trigger 2>/dev/null; then
+        exit 11
+    fi
+fi
+if [ -d /proc/sys ]; then
+    if touch /proc/sys/catbox_ro_probe 2>/dev/null; then
+        exit 12
+    fi
+fi
+test "$(wc -c < /etc/secret_file)" = "0"
+test -z "$(ls -A /etc/secret_dir)"
+test "$(stat -c "%a" /etc/secret_dir)" = "755"
+if touch /etc/secret_dir/x 2>/dev/null; then
+    exit 13
+fi
+if touch /etc/ro_etc_probe 2>/dev/null; then
+    exit 14
+fi
+'
+rm -rf "${ROOTFS}/etc/secret_dir" "${ROOTFS}/etc/secret_file"
+
+SYM_MASK_ROOT="${WORK_DIR}/bad_root_mask_sym"
+cp -a "${ROOTFS}" "${SYM_MASK_ROOT}"
+ln -s /tmp "${SYM_MASK_ROOT}/etc/mask_symlink"
+SYM_MASK_ERR="${WORK_DIR}/sym_mask.err"
+if "${CATBOX_BIN}" run --id stress-sym-mask --mask-path /etc/mask_symlink --rootfs "${SYM_MASK_ROOT}" /bin/true 2>"${SYM_MASK_ERR}"; then
+    echo "stress_test: символическая ссылка в --mask-path не была отклонена" >&2
+    exit 1
+fi
+grep -q 'символическую ссылку' "${SYM_MASK_ERR}"
+test ! -d /sys/fs/cgroup/catbox/stress-paths
+test ! -d /sys/fs/cgroup/catbox/stress-sym-mask
+pass "16. maskedPaths, readonlyPaths и защита от симлинков подтверждены"
+
+echo "=== [17/21] Фильтрация системных вызовов seccomp, --seccomp и --no-seccomp ==="
+SECCOMP_STATUS="$("${CATBOX_BIN}" run --id stress-seccomp-on --rootfs "${ROOTFS}" /bin/grep '^Seccomp:' /proc/1/status)"
+printf '%s\n' "${SECCOMP_STATUS}" | grep -Eq '^Seccomp:[[:space:]]*2$'
+
+SECCOMP_CHECK_OUT="$("${CATBOX_BIN}" run --id stress-seccomp-cap --cap-add ALL --rootfs "${ROOTFS}" /bin/stress_worker seccomp-check)"
+echo "${SECCOMP_CHECK_OUT}"
+printf '%s\n' "${SECCOMP_CHECK_OUT}" | grep -qx 'SECCOMP_OK'
+
+CUSTOM_SECCOMP="${WORK_DIR}/custom_seccomp.json"
+cat > "${CUSTOM_SECCOMP}" <<'EOF'
+{
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "syscalls": [
+    {
+      "names": ["getpriority"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 13
+    }
+  ]
+}
+EOF
+CUSTOM_SEC_OUT="$("${CATBOX_BIN}" run --id stress-seccomp-custom --seccomp "${CUSTOM_SECCOMP}" --rootfs "${ROOTFS}" /bin/stress_worker prio-check)"
+printf '%s\n' "${CUSTOM_SEC_OUT}" | grep -qx 'PRIO_EACCES'
+
+SECCOMP_OFF="$("${CATBOX_BIN}" run --id stress-seccomp-off --no-seccomp --rootfs "${ROOTFS}" /bin/grep '^Seccomp:' /proc/1/status)"
+printf '%s\n' "${SECCOMP_OFF}" | grep -Eq '^Seccomp:[[:space:]]*0$'
+test ! -d /sys/fs/cgroup/catbox/stress-seccomp-on
+test ! -d /sys/fs/cgroup/catbox/stress-seccomp-cap
+test ! -d /sys/fs/cgroup/catbox/stress-seccomp-custom
+test ! -d /sys/fs/cgroup/catbox/stress-seccomp-off
+pass "17. Фильтр seccomp (Seccomp=2, блокировка с CAP_ALL, кастомный JSON и --no-seccomp) подтверждён"
+
+echo "=== [18/21] Изолированный /dev/shm (tmpfs, --shm-size) и лимиты rlimits ==="
+"${CATBOX_BIN}" run --id stress-shm --shm-size 4M --user 1000:2000 --rootfs "${ROOTFS}" /bin/sh -c '
+set -eu
+grep -q "shm /dev/shm tmpfs" /proc/mounts
+grep " /dev/shm " /proc/mounts | grep -q "nosuid"
+grep " /dev/shm " /proc/mounts | grep -q "nodev"
+grep " /dev/shm " /proc/mounts | grep -q "noexec"
+test "$(stat -c "%a" /dev/shm)" = "1777"
+dd if=/dev/zero of=/dev/shm/ok.bin bs=1048576 count=2 2>/dev/null
+rm -f /dev/shm/ok.bin
+if dd if=/dev/zero of=/dev/shm/too_big.bin bs=1048576 count=8 2>/dev/null; then
+    exit 21
+fi
+rm -f /dev/shm/too_big.bin
+cp /bin/true /dev/shm/try_exec
+chmod 755 /dev/shm/try_exec
+if /dev/shm/try_exec 2>/dev/null; then
+    exit 22
+fi
+'
+RLIMIT_OUT="$("${CATBOX_BIN}" run --id stress-rlimit --rlimit nofile=32:64 --rlimit core=0 --rootfs "${ROOTFS}" /bin/stress_worker rlimit-check 32)"
+echo "${RLIMIT_OUT}"
+printf '%s\n' "${RLIMIT_OUT}" | grep -q '^RLIMIT_OK '
+test ! -d /sys/fs/cgroup/catbox/stress-shm
+test ! -d /sys/fs/cgroup/catbox/stress-rlimit
+pass "18. Изолированный /dev/shm (1777, noexec, 4M ENOSPC) и rlimits (nofile=32, core=0) подтверждены"
+
+echo "=== [19/21] Сетевая изоляция CLONE_NEWNET (--net none|host и loopback lo) ==="
+NET_LO_OUT="$("${CATBOX_BIN}" run --id stress-net-lo --net none --rootfs "${ROOTFS}" /bin/sh -c '
+set -eu
+IFACES="$(awk -F: "NR>2 {gsub(/ /,\"\",\$1); print \$1}" /proc/net/dev)"
+test "${IFACES}" = "lo"
+/bin/stress_worker net-loopback
+')"
+echo "${NET_LO_OUT}"
+printf '%s\n' "${NET_LO_OUT}" | grep -q '^NET_LOOPBACK_OK '
+
+NET_READY="${WORK_DIR}/net_host.ready"
+"${WORK_DIR}/host_stress_worker" net-listen 0 "${NET_READY}" &
+HOST_NET_PID=$!
+register_bg_pid "${HOST_NET_PID}"
+wait_for_ready_file "${NET_READY}" "${HOST_NET_PID}" "host-net-listen"
+TEST_PORT="$(awk 'NR==1 {print $2}' "${NET_READY}")"
+is_positive_int "${TEST_PORT}"
+
+NONE_BIND_OUT="$("${CATBOX_BIN}" run --id stress-net-none-bind --net none --rootfs "${ROOTFS}" /bin/stress_worker net-try-bind "${TEST_PORT}")"
+printf '%s\n' "${NONE_BIND_OUT}" | grep -qx 'BIND_OK'
+
+set +e
+HOST_BIND_OUT="$("${CATBOX_BIN}" run --id stress-net-host-bind --net host --rootfs "${ROOTFS}" /bin/stress_worker net-try-bind "${TEST_PORT}")"
+HOST_BIND_EC=$?
+set -e
+test "${HOST_BIND_EC}" -eq 4
+printf '%s\n' "${HOST_BIND_OUT}" | grep -qx 'BIND_EADDRINUSE'
+
+kill -TERM "${HOST_NET_PID}" 2>/dev/null || true
+wait "${HOST_NET_PID}" 2>/dev/null || true
+BG_PIDS=()
+test ! -d /sys/fs/cgroup/catbox/stress-net-lo
+test ! -d /sys/fs/cgroup/catbox/stress-net-none-bind
+test ! -d /sys/fs/cgroup/catbox/stress-net-host-bind
+pass "19. CLONE_NEWNET (--net none + lo TCP, изоляция порта ${TEST_PORT} vs --net host) подтверждён"
+
+echo "=== [20/21] Параллельный запуск (${PARALLEL_COUNT}) и защита от коллизии --id ==="
 PAR_DIR="${WORK_DIR}/parallel"
 mkdir -p "${PAR_DIR}"
 PAR_PIDS=()
@@ -591,9 +737,9 @@ cat "${DUP_ERR}"
 wait "${DUP_A}"
 BG_PIDS=()
 test ! -d /sys/fs/cgroup/catbox/stress-dup
-pass "16. Параллельные запуски (${PARALLEL_COUNT}) и защита коллизии --id пройдены"
+pass "20. Параллельные запуски (${PARALLEL_COUNT}) и защита коллизии --id пройдены"
 
-echo "=== [17/17] Серийные запуски (${SEQ_COUNT}) и аудит утечек cgroup/процессов ==="
+echo "=== [21/21] Серийные запуски (${SEQ_COUNT}) и аудит утечек cgroup/процессов ==="
 SEQ_FILE="${WORK_DIR}/seq_stats.jsonl"
 : > "${SEQ_FILE}"
 for idx in $(seq 1 "${SEQ_COUNT}"); do
@@ -698,6 +844,6 @@ if pgrep -x stress_worker >/dev/null 2>&1; then
     echo "stress_test: обнаружены незавершённые процессы stress_worker" >&2
     exit 1
 fi
-pass "17. Профилирование ${SEQ_COUNT} запусков и аудит утечек завершены чисто"
+pass "21. Профилирование ${SEQ_COUNT} запусков и аудит утечек завершены чисто"
 
 echo "ALL_STRESS_TESTS_PASSED"
