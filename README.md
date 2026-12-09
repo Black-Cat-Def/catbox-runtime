@@ -57,8 +57,8 @@ sequenceDiagram
 ```text
 catbox/
   .gitattributes             фиксация LF для исходников, CMake, YAML и shell-скриптов
-  .github/workflows/ci.yml   CI: сборка GCC/Clang (Release и Debug ASan/UBSan), CTest, smoke и стресс-тесты
-  CMakeLists.txt             сборка C++17 (catbox_core, catbox, catbox_tests, опциональный LTO)
+  .github/workflows/ci.yml   CI: сборка GCC/Clang (Release и Debug ASan/UBSan), GoogleTest/CTest, smoke и стресс-тесты
+  CMakeLists.txt             сборка C++17 (catbox_core, catbox, GoogleTest catbox_tests, опциональный LTO)
   docs/
     MANUAL.md                справочник по флагам CLI, OCI config.json, безопасности и телеметрии
   include/
@@ -83,7 +83,11 @@ catbox/
     sync.cpp                 реализация SyncPipe с обработкой EINTR
     telemetry.cpp            чтение cpu.stat, memory.* и pids.*
   tests/
-    catbox_tests.cpp         модульные тесты (CLI, SyncPipe, cgroups, OCI, capabilities, seccomp, rlimits, телеметрия)
+    test_helpers.hpp         общие фикстуры и RAII-хелперы GoogleTest (TempDirFixture, CerrCapture)
+    cli_test.cpp             модульные тесты GoogleTest (CLI, валидация флагов, параметризованные ошибки)
+    cgroup_telemetry_test.cpp модульные тесты GoogleTest (cgroups v2, контроллеры, телеметрия, статистика)
+    oci_test.cpp             модульные тесты GoogleTest (OCI config.json, сериализация, пути, параметризованные ошибки)
+    security_isolation_test.cpp модульные тесты GoogleTest (SyncPipe, isolation, capabilities, rlimits, cBPF seccomp)
     stress_worker.c          статический C-воркер для стресс-тестов памяти, CPU, fork-бомб, IPC, seccomp, rlimits и сети
   scripts/
     benchmark_runc.sh        бенчмарк времени старта catbox, crun и runc (JSON и Markdown)
@@ -162,7 +166,7 @@ catbox/
 ### 1. Зависимости (Ubuntu / Debian)
 
 ```bash
-sudo apt update && sudo apt install -y build-essential cmake curl pkg-config libcap-dev nlohmann-json3-dev busybox-static
+sudo apt update && sudo apt install -y build-essential cmake curl pkg-config libcap-dev nlohmann-json3-dev libgtest-dev busybox-static
 ```
 
 ### 2. Подготовка rootfs (BusyBox)
@@ -181,7 +185,7 @@ chmod +x scripts/fetch_rootfs.sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 
-# Запуск модульных тестов
+# Запуск модульных тестов (GoogleTest + CTest)
 ctest --test-dir build --output-on-failure
 
 # Установка в /usr/local/bin
@@ -300,7 +304,7 @@ sudo ./scripts/benchmark_runc.sh --catbox ./build/catbox --rootfs .rootfs/busybo
   - [x] Канал синхронизации `SyncPipe` на `pipe2(O_CLOEXEC)` с обработкой `EINTR`.
   - [x] Порождение процесса (`clone`: PID, Mount, UTS, IPC) с RAII-стеком (guard page), контролем дочернего PID и сигналами.
   - [x] Изоляция ФС (`pivot_root(".", ".")`, отмонтирование старого корня, `/proc`), закрытие дескрипторов и `clearenv`.
-  - [x] Модульные тесты (`tests/catbox_tests.cpp`) и CI в GitHub Actions.
+  - [x] Модульные тесты на GoogleTest (`tests/*_test.cpp`) и CI в GitHub Actions.
 
 - [x] **Этап 2. Контроль ресурсов и cgroups v2**
   - [x] Проверка unified hierarchy (`CGROUP2_SUPER_MAGIC`), создание `/sys/fs/cgroup/catbox/<id>`, запись PID в `cgroup.procs` до разблокировки `SyncPipe` и RAII-удаление контрольной группы.

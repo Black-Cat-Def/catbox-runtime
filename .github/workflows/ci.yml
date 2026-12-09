@@ -37,7 +37,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake pkg-config libcap-dev nlohmann-json3-dev clang
+          sudo apt-get install -y cmake pkg-config libcap-dev nlohmann-json3-dev libgtest-dev clang
 
       - name: Configure (${{ matrix.name }})
         env:
@@ -73,7 +73,7 @@ jobs:
 
       - name: Build Release
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCATBOX_BUILD_TESTS=OFF
           cmake --build build --parallel
 
       - name: Verify CLI without root

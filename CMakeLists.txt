@@ -102,14 +102,65 @@ target_compile_options(catbox PRIVATE ${CATBOX_WARNING_FLAGS})
 include(GNUInstallDirs)
 install(TARGETS catbox DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-option(CATBOX_BUILD_TESTS "Build unit tests" ON)
+option(CATBOX_BUILD_TESTS "Build unit tests with GoogleTest" ON)
+option(CATBOX_FETCH_GTEST "Fetch GoogleTest via FetchContent if not found locally" ON)
 
 if (CATBOX_BUILD_TESTS)
     enable_testing()
-    add_executable(catbox_tests tests/catbox_tests.cpp)
-    target_link_libraries(catbox_tests PRIVATE catbox_core)
+    find_package(GTest QUIET CONFIG)
+    if (GTest_FOUND AND TARGET GTest::gtest_main)
+        message(STATUS "GoogleTest found via CMake config")
+    else()
+        find_package(GTest QUIET)
+        if (GTest_FOUND AND (TARGET GTest::gtest_main OR TARGET GTest::Main))
+            message(STATUS "GoogleTest found via FindGTest module")
+        elseif (CATBOX_FETCH_GTEST)
+            include(FetchContent)
+            if (POLICY CMP0135)
+                cmake_policy(SET CMP0135 NEW)
+            endif()
+            set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+            set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+            set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+            FetchContent_Declare(
+                googletest
+                URL https://github.com/google/googletest/releases/download/v1.17.0/googletest-1.17.0.tar.gz
+                URL_HASH SHA256=65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c
+            )
+            FetchContent_MakeAvailable(googletest)
+            if (TARGET gtest)
+                get_target_property(CATBOX_GTEST_INC gtest INTERFACE_INCLUDE_DIRECTORIES)
+                if (CATBOX_GTEST_INC)
+                    set_target_properties(gtest PROPERTIES
+                        INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${CATBOX_GTEST_INC}"
+                    )
+                endif()
+            endif()
+            message(STATUS "GoogleTest v1.17.0 fetched via FetchContent")
+        else()
+            message(FATAL_ERROR "GoogleTest not found (install libgtest-dev or enable CATBOX_FETCH_GTEST)")
+        endif()
+    endif()
+
+    set(CATBOX_GTEST_MAIN_TARGET GTest::gtest_main)
+    if (NOT TARGET GTest::gtest_main AND TARGET GTest::Main)
+        set(CATBOX_GTEST_MAIN_TARGET GTest::Main)
+    endif()
+
+    add_executable(catbox_tests
+        tests/cli_test.cpp
+        tests/cgroup_telemetry_test.cpp
+        tests/oci_test.cpp
+        tests/security_isolation_test.cpp
+    )
+    target_include_directories(catbox_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(catbox_tests PRIVATE catbox_core ${CATBOX_GTEST_MAIN_TARGET})
     target_compile_options(catbox_tests PRIVATE ${CATBOX_WARNING_FLAGS})
-    add_test(NAME catbox_unit_tests COMMAND catbox_tests)
+
+    include(GoogleTest)
+    gtest_discover_tests(catbox_tests
+        DISCOVERY_TIMEOUT 30
+    )
 endif()
 
 option(CATBOX_ENABLE_LTO "Enable IPO/LTO for Release builds" ON)

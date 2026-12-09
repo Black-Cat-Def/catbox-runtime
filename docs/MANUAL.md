@@ -47,14 +47,14 @@
 
 - **ОС:** Linux с ядром **>= 5.8** и смонтированной единой иерархией **cgroups v2** (`cgroup2fs` в `/sys/fs/cgroup`). На Windows запускается через WSL2 или Linux VM.
 - **Компилятор:** GCC >= 8 или Clang >= 7 с поддержкой **C++17**.
-- **Инструменты и библиотеки:** `cmake >= 3.16`, `pkg-config`, `libcap-dev` (`libcap` и `<sys/capability.h>`), `nlohmann-json3-dev` (опционально — при отсутствии CMake скачает `v3.11.3` автоматически, если включена `CATBOX_FETCH_NLOHMANN_JSON`).
+- **Инструменты и библиотеки:** `cmake >= 3.16`, `pkg-config`, `libcap-dev` (`libcap` и `<sys/capability.h>`), `nlohmann-json3-dev` (опционально — при отсутствии CMake скачает `v3.11.3` автоматически, если включена `CATBOX_FETCH_NLOHMANN_JSON`), `libgtest-dev` (опционально — при отсутствии CMake скачает GoogleTest `v1.17.0` автоматически, если включена `CATBOX_FETCH_GTEST`).
 - **Права:** для подкоманды `run` необходим `EUID == 0` (`sudo`); для `--help`, `--version` и подкоманды `spec` права суперпользователя **не требуются**.
 
 ### Зависимости (Ubuntu / Debian)
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential cmake curl pkg-config libcap-dev nlohmann-json3-dev busybox-static
+sudo apt-get install -y build-essential cmake curl pkg-config libcap-dev nlohmann-json3-dev libgtest-dev busybox-static
 ```
 
 ### Опции конфигурации CMake
@@ -63,7 +63,8 @@ sudo apt-get install -y build-essential cmake curl pkg-config libcap-dev nlohman
 |---|---|---|
 | `CMAKE_BUILD_TYPE` | — | Рекомендуется `Release` для эксплуатации/бенчмарков или `Debug` для отладки с санитайзерами |
 | `CATBOX_FETCH_NLOHMANN_JSON` | `ON` | Автоматически загружать `nlohmann/json` `v3.11.3` (SHA-256 проверен) через `FetchContent`, если пакет не найден локально |
-| `CATBOX_BUILD_TESTS` | `ON` | Собирать исполняемый файл модульных тестов `catbox_tests` и регистрировать `catbox_unit_tests` в CTest |
+| `CATBOX_BUILD_TESTS` | `ON` | Собирать модульные тесты GoogleTest `catbox_tests` и регистрировать каждый тест в CTest через `gtest_discover_tests` |
+| `CATBOX_FETCH_GTEST` | `ON` | Автоматически загружать GoogleTest `v1.17.0` (SHA-256 проверен) через `FetchContent`, если `libgtest-dev` не найден локально |
 | `CATBOX_ENABLE_LTO` | `ON` | Включать межмодульную оптимизацию (IPO/LTO) для конфигураций `Release` и `MinSizeRel` (если поддерживается компилятором) |
 | `CATBOX_REQUIRE_LIBCAP` | `ON` | Требовать наличие `libcap` и `<sys/capability.h>` на Linux на этапе конфигурации CMake (ошибка конфигурации при отсутствии `libcap-dev`) |
 
